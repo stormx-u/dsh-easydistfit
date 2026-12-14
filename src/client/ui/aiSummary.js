@@ -116,14 +116,50 @@ const truncateText = (value, limit) => {
 }
 
 /**
+ * Describe the p-value caliber for the model: asymptotic vs parametric bootstrap,
+ * and whether every replicate was refitted (Lilliefors-style calibration).
+ * Accepts both the engine's `{method, B, refit, targetB}` block and the legacy
+ * `{B, mcRefit}` shape used before the engine started reporting effective B.
+ * @param {{method?: string, B?: number, refit?: boolean, targetB?: number, mcRefit?: boolean}|null|undefined} calibration
+ */
+function calibrateDigest(calibration) {
+  if (!calibration) return undefined
+  const B = Math.max(0, Math.floor(Number(calibration.B) || 0))
+  const targetB = Math.max(0, Math.floor(Number(calibration.targetB ?? calibration.B) || 0))
+  const refit = Boolean(calibration.refit ?? calibration.mcRefit) && B > 0
+  const method = !B ? 'asymptotic' : calibration.method === 'mixed' ? 'mixed' : 'mc'
+  const downgraded = B > 0 && targetB > B ? `，目标 ${targetB}，已按耗时预算降档` : ''
+  const multipleTesting =
+    '同族 3~4 个检验在 α=0.05 下族级误判率约 10~15%。结果单元格括号内是「经典（参数已知）p」值，与 scipy/MATLAB 的经典口径一致（K-S 为 Kolmogorov 渐近、CvM 同 scipy cramervonmises、A-D 仅正态、χ² 取决于分箱），仅供与其他工具对照，不参与判定。'
+  const note =
+    method === 'asymptotic'
+      ? `p 值来自经典渐近近似（未校准）：K-S/CvM 偏保守、A-D 仅正态族成立、χ² 仅近似，因此 p≥α 只能判「无法判定」，p<α 才可拒绝；「无法判定」≠ 该分布正确。${multipleTesting}`
+      : method === 'mixed'
+        ? `部分检验经参数自助校准（实际生效 B=${B}${downgraded}），其余仍为渐近近似（只能判「无法判定」）；「不拒绝」≠ 该分布正确。${multipleTesting}`
+        : refit
+          ? `p 值来自参数自助校准（实际生效 B=${B}${downgraded}，每轮重抽样后重新拟合参数，Lilliefors 式）；p<α 判拒绝、p≥α 判不拒绝，「不拒绝」≠ 该分布正确。${multipleTesting}`
+          : `p 值来自参数自助（实际生效 B=${B}${downgraded}，仅重抽样未重拟合），偏保守，结论多为「不拒绝/无法判定」；需要严格校准请打开「每轮重拟合参数」。${multipleTesting}`
+  return {
+    B,
+    targetB,
+    refit,
+    method,
+    pValues: method === 'asymptotic' ? 'asymptotic' : refit ? 'parametric-bootstrap-calibrated' : 'parametric-bootstrap-conservative',
+    note,
+  }
+}
+
+/**
  * Build the digest posted to `/api/dsh-distfit/explain`.
  * @param result - engine `analyze()` result.
  * @param columns - parsed table columns (`{name, values}`).
  * @param chosen - selected distribution ids.
  * @param alpha - significance level.
+ * @param calibration - `{method, B, refit, targetB}` (engine) or legacy `{B, mcRefit}`;
+ *   defaults to `result.calibration` when omitted.
  * @returns plain JSON summary, or null when there is nothing to analyse.
  */
-export function buildAiSummary(result, columns, chosen, alpha) {
+export function buildAiSummary(result, columns, chosen, alpha, calibration = null) {
   if (!result || !Array.isArray(result.rows) || !result.rows.length) return null
 
   const names = (columns ?? []).map((c) => (typeof c === 'string' ? c : c.name)).filter(Boolean)
@@ -170,6 +206,13 @@ export function buildAiSummary(result, columns, chosen, alpha) {
 
     for (const entry of top) {
       const detail = byId.get(entry.distId) ?? {}
+      const testEntries = detail.tests ?? {}
+      // Which of this family's tests could not be calibrated (asymptotic only):
+      // those can never be judged "not rejected", so the model must not read a
+      // large p as evidence of a good fit.
+      const uncalibrated = Object.keys(testEntries).filter(
+        (id) => testEntries[id]?.calibrated === false && Number.isFinite(testEntries[id]?.p),
+      )
       ranking.push({
         dataset: name,
         dist: detail.distName ?? entry.distId,
@@ -186,24 +229,40 @@ export function buildAiSummary(result, columns, chosen, alpha) {
           cvm: round(detail.tests?.cvm?.p),
           chi2: round(detail.tests?.chi2?.p),
         },
-        verdict: detail.converged === false ? '未收敛' : '',
+        // Classic (parameter-known) p — the number scipy/MATLAB print for the same
+        // fit; for cross-checking only, never the basis for a verdict.
+        classicP: {
+          ks: round(detail.tests?.ks?.classicP),
+          ad: round(detail.tests?.ad?.classicP),
+          cvm: round(detail.tests?.cvm?.classicP),
+          chi2: round(detail.tests?.chi2?.classicP),
+        },
+        ...(uncalibrated.length ? { uncalibrated } : {}),
+        verdict: detail.converged === false ? '未收敛' : detail.verdict ?? '',
       })
     }
   }
 
   if (!datasets.length) return null
 
-  // The verdict wording lives in the panel; recompute it here from p-values so
-  // the digest and the table always agree.
+  // The engine computes `row.verdict`; only fall back to a p/decision-based
+  // aggregate for older results that predate it. A large p from an uncalibrated
+  // test is NOT a pass — it only supports 「无法判定」.
   for (const row of ranking) {
     if (row.verdict) continue
-    const p = Object.values(row.p).filter((v) => v !== null)
-    if (!p.length) {
+    const ids = Object.keys(row.p).filter((id) => row.p[id] !== null)
+    if (!ids.length) {
       row.verdict = '无检验'
       continue
     }
-    const failed = p.filter((v) => v < alpha).length
-    row.verdict = failed === 0 ? '接受' : failed === p.length ? '拒绝' : '部分拒绝'
+    const uncalibrated = new Set(row.uncalibrated ?? [])
+    let rejects = 0
+    let passes = 0
+    for (const id of ids) {
+      if (row.p[id] < alpha) rejects += 1
+      else if (!uncalibrated.has(id)) passes += 1
+    }
+    row.verdict = !rejects ? (passes ? '不拒绝' : '无法判定') : passes ? '部分拒绝' : '拒绝'
   }
 
   const warnings = (result.warnings ?? [])
@@ -215,6 +274,7 @@ export function buildAiSummary(result, columns, chosen, alpha) {
     alpha: finite(alpha) ?? 0.05,
     tests: Array.isArray(result.testsUsed) ? result.testsUsed : Object.keys(ranking[0]?.p ?? { ks: 1, ad: 1, cvm: 1, chi2: 1 }),
     chosen: Array.isArray(chosen) ? chosen.slice(0, 40) : [],
+    calibration: calibrateDigest(calibration ?? result.calibration ?? null),
     datasets,
     ranking,
     warnings,

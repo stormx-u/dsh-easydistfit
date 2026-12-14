@@ -22,7 +22,12 @@ export const name = NS
 export const inject = []
 
 const DEFAULT_DISTS = ['normal', 'lognormal', 'gumbel', 'gev', 'gamma', 'weibull']
-const DEFAULT_TESTS = ['ks', 'ad', 'chi2']
+const DEFAULT_TESTS = ['ks', 'ad', 'cvm', 'chi2']
+const DEFAULT_ALPHA = 0.05
+/** Default parametric-bootstrap replicates (calibrated p-values). 0 = asymptotic. */
+const DEFAULT_B = 999
+/** Default wall-time budget for the Monte-Carlo nulls (engine default). */
+const DEFAULT_BUDGET_MS = 2500
 
 const familyList = () => (Array.isArray(DISTS) ? DISTS : Object.values(DISTS || {}))
 
@@ -83,7 +88,130 @@ function fmtP(p) {
   return v.toFixed(3)
 }
 
-function toMarkdown(result, alpha) {
+/**
+ * Table cell: calibrated p, with the classic (parameter-known) p in parentheses
+ * so the number can be lined up with scipy/MATLAB output. The parenthesised
+ * value never participates in the verdict.
+ */
+function fmtPCell(entry) {
+  const p = fmtP(entry?.p)
+  if (p === '—') return '—'
+  const raw = entry?.classicP
+  if (raw === null || raw === undefined) return p
+  const classic = Number(raw)
+  if (!Number.isFinite(classic)) return p
+  return `${p} (${fmtP(classic)})`
+}
+
+/**
+ * Per-test decision. The engine reports `decision`; this fallback keeps the
+ * host usable (and honest) if only `p` + `calibrated` arrive. Only a
+ * calibrated test may claim "does not reject"; an asymptotic p >= α is
+ * undecidable, never a pass.
+ */
+function decisionOf(entry, alpha) {
+  if (!entry || !Number.isFinite(Number(entry.p))) return null
+  if (entry.decision === 'reject' || entry.decision === 'noreject' || entry.decision === 'undecided') {
+    return entry.decision
+  }
+  if (Number(entry.p) < alpha) return 'reject'
+  return entry.calibrated === true ? 'noreject' : 'undecided'
+}
+
+/**
+ * Fallback verdict, mirroring the engine rules (the engine verdict wins):
+ * reject + calibrated pass -> partial; reject only -> reject; at least one
+ * calibrated pass -> does not reject; otherwise undecidable.
+ */
+function verdictOfRow(row, alpha) {
+  const known = row?.verdict
+  if (known === '拒绝' || known === '不拒绝' || known === '部分拒绝' || known === '无法判定' || known === '—') {
+    return known
+  }
+  const tests = row?.tests || {}
+  let reject = 0
+  let calibratedPass = 0
+  let any = 0
+  for (const id of DEFAULT_TESTS) {
+    const entry = tests[id]
+    const decision = decisionOf(entry, alpha)
+    if (!decision) continue
+    any += 1
+    if (decision === 'reject') reject += 1
+    else if (decision === 'noreject' && entry?.calibrated === true) calibratedPass += 1
+  }
+  if (!any) return '—'
+  if (reject && calibratedPass) return '部分拒绝'
+  if (reject) return '拒绝'
+  if (calibratedPass) return '不拒绝'
+  return '无法判定'
+}
+
+/**
+ * One-line p-value caliber note appended to the agent-facing markdown, so the
+ * model knows whether the reported p-values are calibrated or asymptotic, how
+ * to read a non-rejection, and how big the multiple-testing effect is.
+ */
+function calibrationNote(calibration, alpha = DEFAULT_ALPHA, requestedB = null) {
+  const B = Math.max(0, Math.floor(Number(calibration?.B) || 0))
+  const refit = Boolean(calibration?.refit ?? calibration?.mcRefit) && B > 0
+  const method = String(calibration?.method || (B > 0 ? 'mc' : 'asymptotic'))
+  const target = requestedB === null ? null : Math.max(0, Math.floor(Number(requestedB) || 0))
+  const effective = target === null ? `实际生效 B=${B}` : `实际生效 B=${B}（目标 ${target}）`
+  const downgraded = Boolean(target !== null && target > B) ? '；已按耗时预算降档，原因见上方告警' : ''
+  const multiple =
+    `另外，同一族同时用 3~4 个检验，α=${alpha} 下的族级误判率约 10~15%（多重检验）；逐检验结论不等于整体结论，请结合 AIC/ΔAIC、P-P 图判断。`
+  const classic =
+    'p 单元格括号内是经典（参数已知）p 值：K-S 为 Kolmogorov 渐近公式（与 MATLAB `kstest` 一致；scipy 小样本用精确分布，可能差 ≤0.02）、CvM 为 Csörgő–Faraway 简单零分布（同 scipy `cramervonmises`）、A-D 仅正态族有经典值（D\'Agostino–Stephens）、χ² 取决于分箱（本工具用等概率箱，MATLAB `chi2gof` 默认等宽箱，数值通常不同）。括号值仅供与其他工具对照，不参与判定。'
+  if (method === 'mc' && B > 0) {
+    const rule = refit
+      ? `判定口径：p<α=${alpha} 判「拒绝」，p≥α 判「不拒绝」；「不拒绝」≠ 该分布正确。`
+      : `判定口径（未校准）：p<α=${alpha} 只能判「拒绝」，p≥α 一律「无法判定」——未重拟合的参数自助对复合假设仍未校准，请勿据此判「不拒绝」。`
+    return (
+      `p 值口径：${refit ? '参数自助校准' : '参数自助（未校准）'}（${effective}${downgraded}；` +
+      `${refit ? '每次重抽样都重新估计参数，Lilliefors 式复合假设校准' : '仅重抽样、未重新估计参数，对复合假设未校准'}）。` +
+      rule +
+      classic +
+      multiple
+    )
+  }
+  if (method === 'mixed') {
+    return (
+      `p 值口径：混合口径（部分检验为参数自助校准，其余为渐近近似；${effective}${downgraded}）。` +
+      `已校准的检验：p<α=${alpha} 判「拒绝」，p≥α 判「不拒绝」；未校准的检验只能判「拒绝」或「无法判定（渐近近似，未校准）」。` +
+      '「不拒绝」「无法判定」均 ≠ 该分布正确。' +
+      classic +
+      multiple
+    )
+  }
+  return (
+    `p 值口径：经典渐近近似（未校准，${effective}${downgraded}）。` +
+    `K-S/CvM 在参数由样本估计时偏保守（只会漏判、不易误判）：p<α=${alpha} 可判「拒绝」，p≥α 只能判「无法判定」；` +
+    'A-D 渐近公式仅对正态族成立（normal 族 calibrated=true，可正常判定），其余族的 A-D p 值仅供参考；χ² 渐近仅为近似，p≥α 判「无法判定」。' +
+    '「不拒绝/无法判定」≠ 该分布正确。' +
+    classic +
+    multiple +
+    '如需可判定的 p 值，请设 B>0 且 mcRefit=true 做参数自助校准。'
+  )
+}
+
+/** Host-facing calibration summary: `B` is the effective (possibly reduced) value. */
+function normalizeCalibration(raw, requestedB, mcRefit, alpha, tests) {
+  const effectiveB = Math.max(0, Math.floor(Number(raw?.B ?? requestedB) || 0))
+  const targetB = Math.max(0, Math.floor(Number(raw?.targetB ?? requestedB) || 0))
+  const method = String(raw?.method || (effectiveB > 0 ? 'mc' : 'asymptotic'))
+  return {
+    method,
+    B: effectiveB,
+    targetB,
+    budgetMs: Math.max(0, Math.floor(Number(raw?.budgetMs ?? DEFAULT_BUDGET_MS) || 0)),
+    refit: Boolean(raw?.refit ?? mcRefit) && effectiveB > 0,
+    alpha: Number(raw?.alpha) > 0 && Number(raw?.alpha) < 1 ? Number(raw.alpha) : alpha,
+    tests: Array.isArray(raw?.tests) && raw.tests.length ? raw.tests.map(String) : tests.slice(),
+  }
+}
+
+function toMarkdown(result, alpha, calibration = null, requestedB = null) {
   const lines = []
   for (const ds of result.datasets) {
     const rank = result.ranking.filter((r) => r.dataset === ds.name)
@@ -92,16 +220,16 @@ function toMarkdown(result, alpha) {
       `样本：均值 ${sigNum(ds.stats.mean)}，标准差 ${sigNum(ds.stats.sd)}，CV ${sigNum(ds.stats.cv)}，偏度 ${sigNum(ds.stats.skew)}，峰度 ${sigNum(ds.stats.kurt)}`,
     )
     lines.push('')
-    lines.push('| 排名 | 分布 | 参数 | AIC | ΔAIC | 权重 | K-S p | A-D p | 结论 |')
-    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+    lines.push('| 排名 | 分布 | 参数 | AIC | ΔAIC | 权重 | K-S p | A-D p | CvM p | χ² p | 结论 |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
     rank.slice(0, 8).forEach((r, i) => {
       const detail = result.rows.find((x) => x.dataset === ds.name && x.distId === r.distId) || {}
       const tests = detail.tests || {}
-      const entries = Object.values(tests).filter((t) => t && Number.isFinite(t.p))
-      const failed = entries.filter((t) => t.p < alpha).length
-      const verdict = entries.length === 0 ? '—' : failed === 0 ? '接受' : failed === entries.length ? '拒绝' : '部分拒绝'
+      // A test that failed to compute has no entry -> no p -> "—".
+      // Cell format: 校准 p（经典 p）— the parenthesised classic p matches what
+      // scipy/MATLAB print for the same fit and is for comparison only.
       lines.push(
-        `| ${i + 1} | ${detail.distName ?? r.distId} | ${detail.paramsText ?? ''} | ${sigNum(r.aic)} | ${sigNum(r.deltaAic)} | ${sigNum(r.weight, 3)} | ${fmtP(tests.ks?.p)} | ${fmtP(tests.ad?.p)} | ${verdict} |`,
+        `| ${i + 1} | ${detail.distName ?? r.distId} | ${detail.paramsText ?? ''} | ${sigNum(r.aic)} | ${sigNum(r.deltaAic)} | ${sigNum(r.weight, 3)} | ${fmtPCell(tests.ks)} | ${fmtPCell(tests.ad)} | ${fmtPCell(tests.cvm)} | ${fmtPCell(tests.chi2)} | ${verdictOfRow(detail, alpha)} |`,
       )
     })
     lines.push('')
@@ -111,6 +239,8 @@ function toMarkdown(result, alpha) {
     lines.push('跳过/告警：')
     for (const w of warnings) lines.push(`- ${w.dataset} · ${w.distId ?? ''}：${w.reason}`)
   }
+  lines.push('')
+  lines.push(calibrationNote(calibration, alpha, requestedB))
   return lines.join('\n')
 }
 
@@ -280,7 +410,11 @@ export function apply(ctx) {
               .map((d) => `${d.id}(${d.name})`)
               .join(', ')}. ` +
             'Returns per-column descriptive statistics, a ranked table (AIC/ΔAIC/Akaike weight, K-S/A-D/CvM/chi² p-values), ' +
-            'the best-fit parameters and a suggested distribution.',
+            'the best-fit parameters and a suggested distribution. ' +
+            'By default the p-values are calibrated by parametric bootstrap (B=999, refitting the distribution on every replicate, Lilliefors-style); ' +
+            'pass B=0 for asymptotic p-values. The default wall-time budget (budgetMs=2500) may lower the effective B slightly between runs; pass budgetMs=0 for exact reproducibility (slower). ' +
+            'A p-value below α rejects a family; a p-value at or above α means it is not rejected, which is not proof that the distribution is correct. ' +
+            'With 4 tests over many families, expect multiple-testing effects; combine the tests with AIC/ΔAIC and P-P plots.',
           parameters: {
             type: 'object',
             additionalProperties: false,
@@ -312,11 +446,37 @@ export function apply(ctx) {
               tests: {
                 type: 'array',
                 items: { type: 'string', enum: ['ks', 'ad', 'cvm', 'chi2'] },
-                description: 'Goodness-of-fit tests to report (optional; default ks, ad, chi2).',
+                default: DEFAULT_TESTS,
+                description: 'Goodness-of-fit tests to report (optional; default ks, ad, cvm, chi2).',
               },
-              alpha: { type: 'number', description: 'Significance level, default 0.05.' },
-              B: { type: 'number', description: 'Monte-Carlo replicates for p-value calibration, default 0 (asymptotic).' },
-              bins: { type: 'number', description: 'Histogram bins, 0 = auto.' },
+              alpha: {
+                type: 'number',
+                default: DEFAULT_ALPHA,
+                description: 'Significance level, default 0.05.',
+              },
+              B: {
+                type: 'number',
+                default: DEFAULT_B,
+                description:
+                  `Monte-Carlo / parametric-bootstrap replicates for calibrated p-values (default ${DEFAULT_B}). ` +
+                  'Set 0 to disable calibration and use asymptotic p-values. ' +
+                  'The effective B can be reduced for large samples or many families: see warnings[].reason and calibration.B.',
+              },
+              mcRefit: {
+                type: 'boolean',
+                default: true,
+                description:
+                  'When B > 0 (default true): refit the distribution on every bootstrap replicate (Lilliefors-style calibrated composite p-values). ' +
+                  'false keeps the cheaper conservative bootstrap. Ignored when B = 0.',
+              },
+              budgetMs: {
+                type: 'number',
+                default: DEFAULT_BUDGET_MS,
+                description:
+                  `Wall-time budget (ms) for the Monte-Carlo nulls; the engine lowers the effective B to fit it (default ${DEFAULT_BUDGET_MS}). ` +
+                  'Pass 0 to disable the budget and keep the requested B exactly — deterministic and reproducible, but slow for large samples/many families.',
+              },
+              bins: { type: 'number', default: 0, description: 'Histogram bins, 0 = auto.' },
             },
           },
           output: {
@@ -325,12 +485,17 @@ export function apply(ctx) {
               if (!value || value.ok === false) {
                 return [{ type: 'text', text: `DistFit 失败：${value?.error ?? '未知错误'}` }]
               }
-              return [{ type: 'text', text: value.markdown }, { type: 'json', value }]
+              // Text-only on purpose: the DeepSeek "Messages" adapter cannot
+              // represent `json` content blocks in tool results, and would throw
+              // UNSUPPORTED_CONTENT ("cannot represent user/tool-result content
+              // json") before the request leaves DSH. The markdown already
+              // carries the report; the full JSON stays available host-side.
+              return [{ type: 'text', text: value.markdown }]
             },
           },
           timeoutMs: 180000,
           async execute(args) {
-            const alpha = Number(args?.alpha) > 0 && Number(args?.alpha) < 1 ? Number(args.alpha) : 0.05
+            const alpha = Number(args?.alpha) > 0 && Number(args?.alpha) < 1 ? Number(args.alpha) : DEFAULT_ALPHA
             let parsed = []
             if (Array.isArray(args?.columns) && args.columns.length) {
               parsed = args.columns
@@ -348,22 +513,43 @@ export function apply(ctx) {
             const known = new Set(familyList().map((d) => d.id))
             const dists = distsInput.filter((id) => known.has(id))
             const testsInput = Array.isArray(args?.tests) && args.tests.length ? args.tests.map(String) : DEFAULT_TESTS
-            const result = analyze(datasets, {
+            // B = 0 disables calibration; otherwise default 999 with refit on,
+            // matching the engine defaults. The engine may reduce the effective
+            // B (time budget) - calibration.B carries the effective value.
+            const requestedB =
+              args?.B === undefined || args?.B === null ? DEFAULT_B : Math.max(0, Math.floor(Number(args.B) || 0))
+            const mcRefit =
+              requestedB > 0 && (args?.mcRefit === undefined || args?.mcRefit === null ? true : Boolean(args.mcRefit))
+            // budgetMs <= 0 disables the wall-time budget: the requested B is kept
+            // exactly, which makes repeated runs deterministic (but slow).
+            const budgetRaw = Number(args?.budgetMs)
+            const opts = {
               dists: dists.length ? dists : DEFAULT_DISTS,
               tests: testsInput,
               alpha,
-              B: Math.max(0, Number(args?.B) || 0),
-              bins: Math.max(0, Number(args?.bins) || 0),
-              seed: 20260101,
-              maxDists: 32,
-              gridSize: 160,
-            })
+              B: requestedB,
+              mcRefit,
+              bins: Math.max(0, Math.floor(Number(args?.bins) || 0)),
+            }
+            if (args?.budgetMs !== undefined && args?.budgetMs !== null && Number.isFinite(budgetRaw)) {
+              opts.budgetMs = Math.max(0, Math.floor(budgetRaw))
+            }
+            const result = analyze(datasets, opts)
+            const calibration = normalizeCalibration(result.calibration, requestedB, mcRefit, alpha, testsInput)
             const best = {}
             for (const ds of result.datasets) {
               const top = result.ranking.find((r) => r.dataset === ds.name)
               const detail = result.rows.find((r) => r.dataset === ds.name && r.distId === top?.distId)
               best[ds.name] = detail
-                ? { distId: detail.distId, distName: detail.distName, params: detail.params, paramsText: detail.paramsText, aic: detail.aic, bic: detail.bic }
+                ? {
+                    distId: detail.distId,
+                    distName: detail.distName,
+                    params: detail.params,
+                    paramsText: detail.paramsText,
+                    aic: detail.aic,
+                    bic: detail.bic,
+                    verdict: detail.verdict ?? verdictOfRow(detail, alpha),
+                  }
                 : null
             }
             return {
@@ -381,10 +567,14 @@ export function apply(ctx) {
                 aic: r.aic,
                 bic: r.bic,
                 tests: r.tests,
+                verdict: r.verdict ?? verdictOfRow(r, alpha),
+                calibration: r.calibration,
               })),
               best,
               warnings: result.warnings,
-              markdown: toMarkdown(result, alpha),
+              calibration,
+              requestedB,
+              markdown: toMarkdown(result, alpha, calibration, requestedB),
             }
           },
         })

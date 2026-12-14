@@ -1,5 +1,5 @@
 /**
- * dsh-distfit engine self-test  (SPEC §2.7 checks 1–3)
+ * dsh-distfit engine self-test  (SPEC §2.7 checks 1–4)
  *
  *   node scripts/engine-test.mjs
  *
@@ -8,11 +8,14 @@
  * Check 2  special functions against published values; optimisers behave.
  * Check 3  fit() recovers the generating parameters from 400 seeded samples,
  *          per-family documented tolerances; loglik == Σ log pdf.
+ * Check 4  describe() moments match scipy's bias-corrected definitions
+ *          (stats.skew / stats.kurtosis with bias=False).
  *
  * Prints a compact table and exits 1 on the first failing family / on any
  * assertion failure.  Only imports the engine modules.
  */
 import { DISTS, getDist } from '../src/engine/distributions.js'
+import { describe } from '../src/engine/stats.js'
 import {
   lgamma,
   erf,
@@ -450,6 +453,35 @@ function check3() {
 }
 
 /* ================================================================== *
+ * Check 4  describe() moments vs scipy (bias-corrected definitions)
+ * ================================================================== */
+
+function check4() {
+  console.log('check 4   describe() moments vs scipy bias=False')
+  const near = (a, b, tol) => Number.isFinite(a) && Math.abs(a - b) <= tol
+
+  // scipy.stats.skew([1, 2, 3, 4, 10], bias=False)     = 1.6970562748477143
+  // scipy.stats.kurtosis([1, 2, 3, 4, 10], bias=False) = 3.152
+  // describe() rounds to 6 decimals, hence the 1e-6 tolerance.
+  const d = describe([10, 1, 4, 3, 2])
+  if (!near(d.skew, 1.6970562748477143, 1e-6)) {
+    fail('stats', `describe().skew = ${d.skew}, expected 1.6970562748477143 (scipy bias=False)`)
+  }
+  if (!near(d.kurt, 3.152, 1e-6)) {
+    fail('stats', `describe().kurt = ${d.kurt}, expected 3.152 (scipy bias=False)`)
+  }
+
+  // Regression guard: the old G1 correction put (n−2) INSIDE the sqrt, which
+  // multiplies skew by sqrt(n−2) (≈22× at n=500). This seeded normal sample has
+  // correct skew ≈ −0.009 and buggy skew ≈ −0.19, so the threshold separates them.
+  const big = describe(makeSample(getDist('normal'), TEST_PARAMS.normal, 500, 424242))
+  if (!(Math.abs(big.skew) < 0.05)) {
+    fail('stats', `skew of the seeded 500-point normal sample = ${big.skew}; expected |skew| < 0.05`)
+  }
+  console.log(`  ok (fixed-n skew 1.697, n=500 normal skew ${big.skew})`)
+}
+
+/* ================================================================== *
  * Timing report (budget: one fit n=5000 < 150 ms, 23 fits < 2 s)
  * ================================================================== */
 
@@ -480,6 +512,7 @@ const nReg = checkRegistry()
 check1()
 check2()
 check3()
+check4()
 timingReport()
 const dt = Date.now() - t0
 console.log('')
@@ -487,5 +520,5 @@ if (failures) {
   console.log(`FAILED: ${failures} failure(s) in ${dt} ms`)
   process.exit(1)
 } else {
-  console.log(`OK: ${DISTS.length} families (registry rows: ${nReg}), checks 1-3 passed in ${dt} ms`)
+  console.log(`OK: ${DISTS.length} families (registry rows: ${nReg}), checks 1-4 passed in ${dt} ms`)
 }

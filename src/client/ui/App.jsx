@@ -13,6 +13,7 @@ import { SAMPLE_CSV, SAMPLE_NAME } from './sample.js'
 import { ChartFrame, HistFitChart, CdfChart, PpChart, QqChart } from './charts.jsx'
 import { buildAiSummary } from './aiSummary.js'
 import { ExportPanel } from './exportPanel.jsx'
+import { readSpreadsheetFile, describeImport, ACCEPT_ATTR } from './spreadsheet.js'
 
 const DEFAULT_DISTS = ['normal', 'lognormal', 'gumbel', 'gev', 'gamma', 'weibull']
 const TEST_DEFS = [
@@ -99,8 +100,8 @@ export function parseTable(text) {
   return { header, columns: buckets.filter((c) => c.values.length >= 5) }
 }
 
-function buildCsv(rows, columns) {
-  const head = ['数据集', '排名', '分布', '参数', 'logL', 'AIC', 'BIC', 'ΔAIC', '权重', ...TEST_DEFS.map((t) => `${t.label} p`), '判定']
+function buildCsv(rows, columns, caliber = '') {
+  const head = ['数据集', '排名', '分布', '参数', 'logL', 'AIC', 'BIC', 'ΔAIC', '权重', ...TEST_DEFS.map((t) => `${t.label} p`), '判定', 'p 值口径']
   const lines = [head.join(',')]
   for (const r of rows) {
     lines.push(
@@ -116,6 +117,7 @@ function buildCsv(rows, columns) {
         sigNum(r.weight),
         ...TEST_DEFS.map((t) => (r.tests?.[t.id] ? sigNum(r.tests[t.id].p) : '')),
         r.verdict ?? '',
+        `"${caliber}"`,
       ].join(','),
     )
   }
@@ -125,7 +127,14 @@ function buildCsv(rows, columns) {
 function buildMarkdown(result, columns, chosen, alpha, aiText = '') {
   const stamp = new Date().toLocaleString('zh-CN')
   const names = (columns ?? []).map((c) => (typeof c === 'string' ? c : c.name))
-  const lines = [`# 分布拟合报告`, '', `生成时间：${stamp}`, `候选分布：${chosen.length} 个 · 显著性水平 α = ${alpha}`, '']
+  const lines = [
+    `# 分布拟合报告`,
+    '',
+    `生成时间：${stamp}`,
+    `候选分布：${chosen.length} 个 · 显著性水平 α = ${alpha}`,
+    `p 值口径：${calibrationShort(result)}`,
+    '',
+  ]
   for (const col of names) {
     const rows = (result.rows ?? []).filter((r) => r.dataset === col)
     const dataset = (result.datasets ?? []).find((d) => d.name === col)
@@ -148,7 +157,7 @@ function buildMarkdown(result, columns, chosen, alpha, aiText = '') {
       const deltaAic = r.aic - minAic
       const weight = deltas[i] / total
       lines.push(
-        `| ${i + 1} | ${r.distName} | ${(r.paramsText ?? '').replace(/\|/g, '/')} | ${sigNum(r.loglik)} | ${sigNum(r.aic)} | ${nf(deltaAic, 1)} | ${nf(weight, 3)} | ${verdictOf(r.tests, alpha).text} |`,
+        `| ${i + 1} | ${r.distName} | ${(r.paramsText ?? '').replace(/\|/g, '/')} | ${sigNum(r.loglik)} | ${sigNum(r.aic)} | ${nf(deltaAic, 1)} | ${nf(weight, 3)} | ${verdictOf(r, alpha).text} |`,
       )
     })
     lines.push('')
@@ -160,6 +169,10 @@ function buildMarkdown(result, columns, chosen, alpha, aiText = '') {
   if (String(aiText || '').trim()) {
     lines.push(`## AI 解读`, '', String(aiText).trim(), '')
   }
+  lines.push(
+    '> 结论口径：「不拒绝」只表示当前检验下不足以拒绝该分布，≠ 该分布正确；同族 3~4 个检验在同一 α 下族级误判率约 10~15%，请结合 AIC/ΔAIC 与 P-P 图判断。',
+    '',
+  )
   return lines.join('\n')
 }
 
@@ -189,7 +202,10 @@ function buildJson(result, columns) {
         deltaAic: r.deltaAic,
         weight: r.weight,
         tests: r.tests,
+        verdict: r.verdict,
+        calibration: r.calibration,
       })),
+      calibration: result.calibration ?? null,
     },
     null,
     2,
@@ -257,13 +273,67 @@ function Badge({ kind = 'idle', children }) {
   return <span className={`df-badge df-badge-${kind}`}>{children}</span>
 }
 
-function verdictOf(tests, alpha) {
-  const entries = Object.values(tests || {}).filter((t) => t && Number.isFinite(t.p))
-  if (!entries.length) return { kind: 'idle', text: '—', pass: null }
-  const failed = entries.filter((t) => t.p < alpha)
-  if (failed.length === 0) return { kind: 'ok', text: '接受', pass: true }
-  if (failed.length === entries.length) return { kind: 'err', text: '拒绝', pass: false }
-  return { kind: 'warn', text: '部分拒绝', pass: false }
+function decisionOf(entry, alpha) {
+  if (!entry || !Number.isFinite(Number(entry.p))) return null
+  if (entry.decision === 'reject' || entry.decision === 'noreject' || entry.decision === 'undecided') {
+    return entry.decision
+  }
+  // Only a calibrated test may claim "does not reject"; an asymptotic p >= α is
+  // undecidable, never a pass.
+  if (Number(entry.p) < alpha) return 'reject'
+  return entry.calibrated === true ? 'noreject' : 'undecided'
+}
+
+/**
+ * Family-level verdict. The engine already computes `row.verdict`; this local
+ * fallback mirrors its rules so exports and older payloads stay consistent:
+ * reject + calibrated pass -> partial; reject only -> reject; at least one
+ * calibrated pass -> does not reject; otherwise undecidable.
+ */
+function verdictOf(row, alpha) {
+  const known = row?.verdict
+  if (known === '拒绝') return { kind: 'err', text: '拒绝', pass: false }
+  if (known === '部分拒绝') return { kind: 'warn', text: '部分拒绝', pass: false }
+  if (known === '不拒绝') return { kind: 'ok', text: '不拒绝', pass: true }
+  if (known === '无法判定') return { kind: 'idle', text: '无法判定', pass: null }
+  if (known === '—') return { kind: 'idle', text: '—', pass: null }
+  const tests = row?.tests || {}
+  let reject = 0
+  let calibratedPass = 0
+  let any = 0
+  for (const t of TEST_DEFS) {
+    const entry = tests[t.id]
+    const decision = decisionOf(entry, alpha)
+    if (!decision) continue
+    any += 1
+    if (decision === 'reject') reject += 1
+    else if (decision === 'noreject' && entry?.calibrated === true) calibratedPass += 1
+  }
+  if (!any) return { kind: 'idle', text: '—', pass: null }
+  if (reject && calibratedPass) return { kind: 'warn', text: '部分拒绝', pass: false }
+  if (reject) return { kind: 'err', text: '拒绝', pass: false }
+  if (calibratedPass) return { kind: 'ok', text: '不拒绝', pass: true }
+  return { kind: 'idle', text: '无法判定', pass: null }
+}
+
+/** MC vs asymptotic marker for a p-value column, derived from the current rows. */
+function testMethodsOf(rows, id) {
+  const seen = new Set()
+  for (const r of rows || []) {
+    const method = r.tests?.[id]?.method
+    if (method && method !== 'none') seen.add(method)
+  }
+  if (seen.size > 1) return '混合'
+  if (seen.size === 1) return seen.has('mc') ? 'MC' : '渐近'
+  return ''
+}
+
+function calibrationShort(result) {
+  const c = result?.calibration
+  if (!c) return ''
+  if (c.method === 'mc') return `参数自助${c.refit ? `校准 B=${c.B}（重拟合）` : ` B=${c.B}（仅重抽样，未校准）`}`
+  if (c.method === 'mixed') return `混合口径（校准 B=${c.B}，其余渐近）`
+  return '渐近近似（未校准）'
 }
 
 /* ----------------------------------------------------------------- ai text */
@@ -383,8 +453,12 @@ export default function DistFitApp() {
   const [selected, setSelected] = useState(DEFAULT_DISTS)
   const [tests, setTests] = useState(DEFAULT_TESTS)
   const [alpha, setAlpha] = useState(0.05)
-  const [mc, setMc] = useState(false)
+  const [mc, setMc] = useState(true)
   const [mcB, setMcB] = useState(999)
+  const [mcRefit, setMcRefit] = useState(true)
+  // Default: keep the engine's wall-time budget (2500 ms). Turn it off only when
+  // the user needs bit-for-bit reproducibility of the effective B / p-values.
+  const [strictRepro, setStrictRepro] = useState(false)
   const [bins, setBins] = useState(0)
   const [tab, setTab] = useState('density')
   const [focusId, setFocusId] = useState('')
@@ -402,6 +476,9 @@ export default function DistFitApp() {
   const aiCache = useRef(new Map())
   const aiAbort = useRef(null)
   const fileRef = useRef(null)
+  const [importNote, setImportNote] = useState(null)
+  const [importBusy, setImportBusy] = useState(false)
+  const [dropping, setDropping] = useState(false)
 
   // A model call can take a minute; a live counter proves the card is not stuck.
   useEffect(() => {
@@ -434,6 +511,11 @@ export default function DistFitApp() {
   const selKey = selected.join(',')
   const testKey = tests.join(',')
 
+  // Parametric-bootstrap calibration: refitting every replicate is expensive, so
+  // cap B much lower than the plain (no-refit) Monte-Carlo mode.
+  const effB = mc ? Math.max(99, Math.min(mcRefit ? 999 : 5000, Number(mcB) || 999)) : 0
+  const effMcRefit = mc && mcRefit
+
   useEffect(() => {
     if (!datasets.length || !selected.length) {
       setResult(null)
@@ -446,7 +528,9 @@ export default function DistFitApp() {
           dists: selected,
           tests,
           alpha,
-          B: mc ? Math.max(99, Math.min(5000, Number(mcB) || 999)) : 0,
+          B: effB,
+          mcRefit: effMcRefit,
+          budgetMs: strictRepro ? 0 : 2500,
           bins: Number(bins) || 0,
           seed: 20260101,
           maxDists: 32,
@@ -464,12 +548,12 @@ export default function DistFitApp() {
     }, 24)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dataKey, selKey, testKey, alpha, mc, mcB, bins])
+  }, [dataKey, selKey, testKey, alpha, effB, effMcRefit, strictRepro, bins])
 
   /* ------------------------------------------------------------- ai interpret */
   const aiSummary = useMemo(
-    () => (result ? buildAiSummary(result, columns, selected, alpha) : null),
-    [result, columns, selected, alpha],
+    () => (result ? buildAiSummary(result, columns, selected, alpha, result.calibration ?? { B: effB, mcRefit: effMcRefit }) : null),
+    [result, columns, selected, alpha, effB, effMcRefit],
   )
   const aiSummaryKey = useMemo(() => (aiSummary ? JSON.stringify(aiSummary) : ''), [aiSummary])
 
@@ -592,7 +676,7 @@ export default function DistFitApp() {
           ...r,
           distName: detail.distName || r.distId,
           tests: tests_,
-          verdict: verdictOf(tests_, alpha).text,
+          verdict: detail.verdict ?? verdictOf(detail, alpha).text,
         }
       })
     const dir = sortKey === 'ks' ? -1 : 1
@@ -609,6 +693,12 @@ export default function DistFitApp() {
   }, [result, activeCol, activeRows, alpha, sortKey])
 
   const best = ranking[0]
+  const bestVerdict = best ? verdictOf(best, alpha) : null
+  const testMethods = useMemo(() => {
+    const out = {}
+    for (const t of TEST_DEFS) out[t.id] = testMethodsOf(activeRows, t.id)
+    return out
+  }, [activeRows])
   const focus = useMemo(() => {
     if (!ranking.length) return null
     return ranking.find((r) => r.distId === focusId) || best
@@ -702,16 +792,46 @@ export default function DistFitApp() {
     setCsvText(draft)
     setEditorOpen(false)
   }
+  /**
+   * One intake path for the file picker and drag-and-drop: .xlsx/.xlsm is
+   * unzipped in the browser, .csv/.tsv is decoded as text, then both go through
+   * the same tab-separated `parseTable()` the paste box uses.
+   */
+  const applyFile = async (file) => {
+    if (!file) return
+    setImportBusy(true)
+    setImportNote(null)
+    try {
+      const parsed = await readSpreadsheetFile(file)
+      setCsvText(parsed.text)
+      setEditorOpen(false)
+      const table = parseTable(parsed.text)
+      setImportNote({
+        text: describeImport(parsed, {
+          fileName: file.name,
+          columns: table.columns.length,
+          values: table.columns.reduce((sum, c) => sum + c.values.length, 0),
+        }),
+        warnings: parsed.warnings ?? [],
+      })
+    } catch (err) {
+      setImportNote({ text: String(err?.message ?? err), error: true })
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
   const onPickFile = (event) => {
     const file = event.target.files?.[0]
-    if (!file) return
-    const reader = new FileReader()
-    reader.onload = () => {
-      setCsvText(String(reader.result ?? ''))
-      setEditorOpen(false)
-    }
-    reader.readAsText(file, 'utf-8')
     event.target.value = ''
+    applyFile(file)
+  }
+
+  const onDropFile = (event) => {
+    event.preventDefault()
+    setDropping(false)
+    const file = event.dataTransfer?.files?.[0]
+    if (file) applyFile(file)
   }
 
   const colCountLabel = `${columns.length} 列 · ${columns.reduce((s, c) => s + c.values.length, 0)} 个数值`
@@ -719,7 +839,18 @@ export default function DistFitApp() {
 
   /* ------------------------------------------------------------------ view */
   return (
-    <div className="df-root">
+    <div
+      className={`df-root${dropping ? ' df-root-drop' : ''}`}
+      onDragOver={(event) => {
+        if (!event.dataTransfer?.types?.includes('Files')) return
+        event.preventDefault()
+        if (!dropping) setDropping(true)
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget === event.target) setDropping(false)
+      }}
+      onDrop={onDropFile}
+    >
       <div className="df-shell">
         <header className="df-header">
           <LogoTile />
@@ -732,6 +863,9 @@ export default function DistFitApp() {
           </div>
           <div className="df-actions">
             {busy ? <span className="df-spinner" aria-label="计算中" /> : null}
+            <button type="button" className="df-btn df-btn-sm" disabled={importBusy} onClick={() => fileRef.current?.click()}>
+              {importBusy ? '读取中…' : '导入文件'}
+            </button>
             <button type="button" className="df-btn df-btn-sm" onClick={() => setCsvText(SAMPLE_CSV)}>
               示例数据
             </button>
@@ -741,7 +875,7 @@ export default function DistFitApp() {
             <button
               type="button"
               className="df-btn df-btn-sm"
-              onClick={() => download('distfit-拟合结果.csv', buildCsv(ranking, columns))}
+              onClick={() => download('distfit-拟合结果.csv', buildCsv(ranking, columns, calibrationShort(result)))}
               disabled={!ranking.length}
             >
               导出 CSV
@@ -762,6 +896,18 @@ export default function DistFitApp() {
           </div>
         </header>
 
+        <input ref={fileRef} type="file" accept={ACCEPT_ATTR} hidden onChange={onPickFile} />
+
+        {importNote ? (
+          <p className={`df-import-note${importNote.error ? ' df-import-note-error' : ''}`} role="status">
+            {importNote.error ? '导入失败：' : '已导入 '}
+            {importNote.text}
+            {importNote.warnings?.length ? (
+              <span className="df-import-warn">（{importNote.warnings.join('；')}）</span>
+            ) : null}
+          </p>
+        ) : null}
+
         {columns.length === 0 ? (
           <div className="df-card">
             <div className="df-empty">
@@ -771,9 +917,14 @@ export default function DistFitApp() {
                 </svg>
               </div>
               <strong>还没有可分析的数据</strong>
-              <span className="df-note">粘贴 CSV / Excel 复制出的多列数据，或直接载入示例数据（木材 / 塑料 / 纤维）。</span>
+              <span className="df-note">
+                把 .xlsx / .xlsm / .csv 文件拖进来，或点「导入文件」；也可以直接粘贴从 Excel 复制出的多列数据。
+              </span>
               <div className="df-row" style={{ marginTop: 6 }}>
-                <button type="button" className="df-btn df-btn-primary df-btn-sm" onClick={() => setCsvText(SAMPLE_CSV)}>
+                <button type="button" className="df-btn df-btn-primary df-btn-sm" onClick={() => fileRef.current?.click()}>
+                  导入文件
+                </button>
+                <button type="button" className="df-btn df-btn-sm" onClick={() => setCsvText(SAMPLE_CSV)}>
                   载入示例数据
                 </button>
                 <button type="button" className="df-btn df-btn-sm" onClick={openEditor}>
@@ -893,29 +1044,51 @@ export default function DistFitApp() {
                     </select>
                   </div>
                   <div className="df-field">
-                    <label htmlFor="df-mc">蒙特卡洛校准</label>
+                    <label htmlFor="df-mc">参数自助校准（MC）</label>
                     <input
                       id="df-mc"
                       type="checkbox"
                       checked={mc}
                       onChange={(e) => setMc(e.target.checked)}
-                      title="参数由样本估计时，经典 p 值偏乐观；用参数自助法重抽样校准。"
+                      title="默认开启：参数由样本估计时经典 p 值偏乐观，用参数自助法重抽样校准；引擎会按耗时预算自动降档 B。关闭则只用渐近 p 值（B=0），多数检验只能判「无法判定」。"
                     />
                   </div>
                   {mc ? (
-                    <div className="df-field">
-                      <label htmlFor="df-mcb">重抽样次数 B</label>
-                      <input
-                        id="df-mcb"
-                        className="df-input df-input-num"
-                        type="number"
-                        min={99}
-                        max={5000}
-                        step={100}
-                        value={mcB}
-                        onChange={(e) => setMcB(Number(e.target.value))}
-                      />
-                    </div>
+                    <>
+                      <div className="df-field">
+                        <label htmlFor="df-mcb">重抽样次数 B（目标）</label>
+                        <input
+                          id="df-mcb"
+                          className="df-input df-input-num"
+                          type="number"
+                          min={99}
+                          max={mcRefit ? 999 : 5000}
+                          step={100}
+                          value={mcB}
+                          onChange={(e) => setMcB(Number(e.target.value))}
+                        />
+                      </div>
+                      <div className="df-field">
+                        <label htmlFor="df-mcrefit">每轮重拟合参数</label>
+                        <input
+                          id="df-mcrefit"
+                          type="checkbox"
+                          checked={mcRefit}
+                          onChange={(e) => setMcRefit(e.target.checked)}
+                          title="默认开启：每次重抽样后都重新拟合参数（Lilliefors 式校准），p 值接近均匀、结论更可靠，但更慢。不勾选则只重抽样不重拟合，p 值偏保守。"
+                        />
+                      </div>
+                      <div className="df-field">
+                        <label htmlFor="df-strict">严格复现（关闭耗时预算）</label>
+                        <input
+                          id="df-strict"
+                          type="checkbox"
+                          checked={strictRepro}
+                          onChange={(e) => setStrictRepro(e.target.checked)}
+                          title="默认按 2500 ms 耗时预算自动降档 B，同一数据两次运行的有效 B 可能略有差异（p 值随之微动）。勾选后传 budgetMs=0：B 固定、结果可复现，但大样本/多族会明显变慢。"
+                        />
+                      </div>
+                    </>
                   ) : null}
                   <div className="df-divider" />
                   <div className="df-row df-wrap" style={{ gap: 6 }}>
@@ -940,7 +1113,15 @@ export default function DistFitApp() {
                     ))}
                   </div>
                   <p className="df-hint" style={{ marginTop: 8 }}>
-                    {mc ? `自助法 B=${mcB}：慢约 ${Math.round((Number(mcB) || 999) / 500)} 倍` : '经典渐近 p 值；勾选左项可做参数自助校准。'}
+                    {mc
+                      ? `${mcRefit ? '参数自助校准（每轮重抽样都重拟合，Lilliefors 式）' : '参数自助（仅重抽样不重拟合，p 值偏保守）'}：${
+                          result?.calibration
+                            ? `实际生效 B=${result.calibration.B}（目标 ${result.calibration.targetB ?? mcB}）${
+                                result.calibration.B < (result.calibration.targetB ?? mcB) ? '，已按耗时预算降档' : ''
+                              }`
+                            : `目标 B=${mcB}，结果计算后显示实际生效 B`
+                        }。${strictRepro ? '已关闭耗时预算：B 固定、结果可复现（更慢）。' : 'B 由耗时预算自动降档，两次运行可能略有差异；勾选「严格复现」可固定 B。'}`
+                      : 'B=0：经典渐近 p 值（未校准）。K-S/CvM 偏保守、A-D 仅正态族有效、χ² 仅近似，因此 p≥α 只能判「无法判定」。'}
                   </p>
                 </div>
               </section>
@@ -980,11 +1161,15 @@ export default function DistFitApp() {
                   foot={best ? `AIC ${sigNum(best.aic)} · ΔAIC ${nf(best.deltaAic, 1)}` : ''}
                 />
                 <Kpi
-                  label="拟合结论"
-                  value={best ? (verdictOf(best.tests, alpha).text === '接受' ? '可接受' : '需谨慎') : '—'}
+                  label="最优族检验结论"
+                  value={bestVerdict ? bestVerdict.text : '—'}
                   foot={
                     best
-                      ? `K-S p=${fmtP(best.tests?.ks?.p)} · A-D p=${fmtP(best.tests?.ad?.p)}`
+                      ? bestVerdict && bestVerdict.pass === null
+                        ? `渐近近似，未校准 · K-S p=${fmtP(best.tests?.ks?.p)}`
+                        : `K-S p=${fmtP(best.tests?.ks?.p)} · A-D p=${fmtP(best.tests?.ad?.p)}${
+                            best.calibration?.method === 'mc' ? ` · B=${best.calibration.B}` : ''
+                          }`
                       : ''
                   }
                 />
@@ -1189,8 +1374,17 @@ export default function DistFitApp() {
                           <th className="df-num">ΔAIC</th>
                           <th className="df-num">权重</th>
                           {TEST_DEFS.filter((t) => tests.includes(t.id)).map((t) => (
-                            <th key={t.id} className="df-num" title={`${t.full} p 值`}>
+                            <th
+                              key={t.id}
+                              className="df-num"
+                              title={`${t.full} p 值${testMethods[t.id] ? `（${testMethods[t.id]}）` : ''}`}
+                            >
                               {t.label} p
+                              {testMethods[t.id] ? (
+                                <span style={{ display: 'block', fontSize: 10, fontWeight: 400, opacity: 0.6 }}>
+                                  {testMethods[t.id]}
+                                </span>
+                              ) : null}
                             </th>
                           ))}
                           <th>结论</th>
@@ -1198,7 +1392,7 @@ export default function DistFitApp() {
                       </thead>
                       <tbody>
                         {ranking.map((r) => {
-                          const v = verdictOf(r.tests, alpha)
+                          const v = verdictOf(r, alpha)
                           return (
                             <tr
                               key={r.distId}
@@ -1223,11 +1417,32 @@ export default function DistFitApp() {
                               <td className="df-num">{sigNum(r.aic)}</td>
                               <td className="df-num">{nf(r.deltaAic, 1)}</td>
                               <td className="df-num">{nf(r.weight, 3)}</td>
-                              {TEST_DEFS.filter((t) => tests.includes(t.id)).map((t) => (
-                                <td key={t.id} className="df-num">
-                                  {fmtP(r.tests?.[t.id]?.p)}
-                                </td>
-                              ))}
+                              {TEST_DEFS.filter((t) => tests.includes(t.id)).map((t) => {
+                                const entry = r.tests?.[t.id]
+                                return (
+                                  <td
+                                    key={t.id}
+                                    className="df-num"
+                                    title={
+                                      entry
+                                        ? `${t.full} p（${entry.method === 'mc' ? 'MC 校准' : '渐近近似'}${
+                                            entry.calibrated ? '，已校准' : '，未校准'
+                                          }）${entry.decision ? `：${entry.decision}` : ''}`
+                                        : '该检验未计算'
+                                    }
+                                  >
+                                    {fmtP(entry?.p)}
+                                    {entry && entry.classicP !== null && entry.classicP !== undefined ? (
+                                      <span
+                                        style={{ display: 'block', fontSize: 10, fontWeight: 400, opacity: 0.6 }}
+                                        title={`经典（参数已知）p=${fmtP(entry.classicP)}：${entry.classicBasis || ''}；与 scipy/MATLAB 同口径，仅供对照，不参与判定`}
+                                      >
+                                        经典 {fmtP(entry.classicP)}
+                                      </span>
+                                    ) : null}
+                                  </td>
+                                )
+                              })}
                               <td>
                                 <Badge kind={v.kind}>{v.text}</Badge>
                               </td>
@@ -1330,7 +1545,7 @@ export default function DistFitApp() {
                     数据：{SAMPLE_NAME} · 当前列 {activeCol} · n={activeData.n} · 估计方法：极大似然（Nelder–Mead 多起点）
                   </span>
                   <span className="df-hint">
-                    参数估计值由样本反推，p 值对“复合假设”偏乐观{alpha ? `；判定阈值 α=${alpha}` : ''}。
+                    {`口径：${calibrationShort(result)}；判定阈值 α=${alpha}。「不拒绝」≠ 该分布正确；同族 3~4 个检验在 α=0.05 下族级误判率约 10~15%，请结合 AIC 与 P-P 图。`}
                   </span>
                 </div>
               ) : null}
@@ -1356,10 +1571,9 @@ export default function DistFitApp() {
               <h2 className="df-card-title">编辑数据</h2>
               <span className="df-card-sub">第一行为列名；支持逗号 / 制表符 / 分号分隔，空单元格视为缺失</span>
               <div className="df-card-tools">
-                <button type="button" className="df-btn df-btn-sm" onClick={() => fileRef.current?.click()}>
-                  导入 CSV
+                <button type="button" className="df-btn df-btn-sm" disabled={importBusy} onClick={() => fileRef.current?.click()}>
+                  导入文件
                 </button>
-                <input ref={fileRef} type="file" accept=".csv,.tsv,.txt,text/csv" hidden onChange={onPickFile} />
               </div>
             </div>
             <div className="df-modal-body">

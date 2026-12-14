@@ -16,7 +16,9 @@
  *    the reference Python implementation's `np.percentile`.
  */
 
-/** Euler–Mascheroni constant (kept local so stats.js has no dependencies). */
+import { normCdf, normPdf } from './special.js';
+
+/** Euler–Mascheroni constant (kept local so stats.js has no other dependencies). */
 const EULER_GAMMA = 0.5772156649015329;
 
 /** Smallest positive normal used to avoid 0 in log/ratio computations. */
@@ -178,7 +180,9 @@ export function describe(x) {
   let skew = null;
   if (n >= 3 && m2 > 0) {
     const g1 = m3 / Math.pow(m2, 1.5);
-    skew = (Math.sqrt((n * (n - 1)) / (n - 2)) * g1);
+    // G1 = sqrt(n(n−1)) / (n−2) · g1  — the n−2 belongs OUTSIDE the sqrt.
+    // (Putting it inside inflates the result by sqrt(n−2): 22× at n = 500.)
+    skew = (Math.sqrt(n * (n - 1)) / (n - 2)) * g1;
   }
   // unbiased EXCESS kurtosis G2 (scipy bias=False)
   let kurt = null;
@@ -322,61 +326,102 @@ export function ecdf(x) {
 /* fitted moments (used by analyze for row.mean / row.sd)              */
 /* ------------------------------------------------------------------ */
 
+/** Simpson weight of abscissa i on a uniform grid of m nodes. */
+function simpsonWeight(i, m) {
+  if (i === 0 || i === m - 1) return 1;
+  return i % 2 === 1 ? 4 : 2;
+}
+
+/** Composite Simpson of `g` on [-T, T] with m nodes (NaN when g is not finite). */
+function simpsonOverZ(g, m, T) {
+  const h = (2 * T) / (m - 1);
+  let s = 0;
+  for (let i = 0; i < m; i++) {
+    const v = g(-T + i * h);
+    if (!Number.isFinite(v)) return NaN;
+    s += simpsonWeight(i, m) * v;
+  }
+  return (s * h) / 3;
+}
+
 /**
- * Mean and standard deviation implied by a distribution, computed numerically
- * from its quantile function:
- *   E[X] = ∫₀¹ Q(u) du,  Var[X] = ∫₀¹ (Q(u) − E[X])² du
- * (Simpson on a u-grid). This works for every family regardless of whether a
- * closed-form moment exists; heavy-tailed families whose moments do not exist
- * (e.g. Cauchy) produce absurd numbers and are reported as `null` by the
- * magnitude guard.
+ * Mean and standard deviation implied by a fitted distribution, computed
+ * numerically from its quantile function through the normal-probability
+ * substitution u = Φ(z):
+ *
+ *   E[X]   = ∫ Q(Φ(z)) φ(z) dz
+ *   Var[X] = ∫ (Q(Φ(z)) − E[X])² φ(z) dz
+ *
+ * Integrating in z-space (instead of a uniform u-grid, which the earlier
+ * version used) keeps the tail weight right: near u → 1 the old grid placed
+ * ~1 node in the region where Q(u) explodes for skewed families, over-
+ * estimating, e.g. the sd of a lognormal with σ = 1 by ~77 % (and the sd for
+ * this project's data by ~10 %). The substitution makes Q(Φ(z)) grow at worst
+ * like exp(λz²) against φ(z) = exp(−z²/2), so either the integral converges
+ * fast or the divergence is visible in the T vs T/2 stability check below.
+ *
+ * Undefined moments (Cauchy, GEV with ξ ≥ 1, …) are reported as `null`: the
+ * integral then keeps growing with T (caught by the stability check) or the
+ * magnitude guard trips.
+ *
+ * `analyze()` prefers the closed forms in `moments.js` and only falls back to
+ * this numeric path for families without one.
  *
  * @param {(p:number)=>number} qf quantile function Q(p)
- * @param {number} [points=1025] odd number of abscissae (Simpson)
- * @param {number} [eps=1e-7] clip u into [eps, 1−eps]
+ * @param {number} [points=4097] odd number of abscissae (Simpson)
+ * @param {number} [zMax=14] integration half-width in standard-normal units
  * @returns {{mean:number|null, sd:number|null}}
  */
-export function quantileMoments(qf, points = 1025, eps = 1e-7) {
+export function quantileMoments(qf, points = 4097, zMax = 14) {
+  if (typeof qf !== 'function') return { mean: null, sd: null };
   const m = points % 2 === 0 ? points + 1 : points;
-  const h = 1 / (m - 1);
-  const vals = new Float64Array(m);
-  for (let i = 0; i < m; i++) {
-    const u = clamp(i * h, eps, 1 - eps);
-    const q = qf(u);
-    vals[i] = Number.isFinite(q) ? q : NaN;
-  }
-  // Simpson weights: 1,4,2,4,...,2,4,1
-  const w = new Float64Array(m);
-  for (let i = 0; i < m; i++) {
-    if (i === 0 || i === m - 1) w[i] = 1;
-    else w[i] = i % 2 === 1 ? 4 : 2;
-  }
-  let s = 0;
-  let ok = true;
-  for (let i = 0; i < m; i++) {
-    if (!Number.isFinite(vals[i])) {
-      ok = false;
-      break;
-    }
-    s += w[i] * vals[i];
-  }
-  if (!ok) return { mean: null, sd: null };
-  const mu = (s * h) / 3;
+  const T = Math.max(4, Number(zMax) || 14);
 
-  let v = 0;
-  for (let i = 0; i < m; i++) {
-    const d = vals[i] - mu;
-    v += w[i] * d * d;
-  }
-  const varq = (v * h) / 3;
-  const sd = varq > 0 ? Math.sqrt(varq) : 0;
+  // Φ(z) is exactly 1 (or 0) in double precision for |z| ≳ 8.2, so Q(Φ(z))
+  // cannot be evaluated there; the weight φ(z) is below 1e-15 and the omitted
+  // contribution is far below double resolution for every family with finite
+  // moments (heavy tails are still detected: the integrand is already huge at
+  // |z| ≈ 13, and the magnitude/stability guards trip).
+  const outOfWindow = (z) => {
+    const u = normCdf(z);
+    return !(u > 0 && u < 1);
+  };
+  const meanIntegrand = (z) => {
+    const phi = normPdf(z);
+    if (!(phi > 0) || outOfWindow(z)) return 0;
+    const q = qf(normCdf(z));
+    return Number.isFinite(q) ? q * phi : NaN;
+  };
 
-  // Magnitude guard: undefined moments (Cauchy etc.) blow up in the u→0/1
-  // limit; report null instead of a meaningless 1e12.
+  const meanT = simpsonOverZ(meanIntegrand, m, T);
+  if (!Number.isFinite(meanT)) return { mean: null, sd: null };
+  // A divergent mean grows roughly like T; a converging one does not move.
+  const meanHalf = simpsonOverZ(meanIntegrand, m, T / 2);
+  const meanScale = Math.max(1, Math.abs(meanT));
+  if (!Number.isFinite(meanHalf) || Math.abs(meanT - meanHalf) > 0.25 * meanScale) {
+    return { mean: null, sd: null };
+  }
+
+  const varIntegrand = (z) => {
+    const phi = normPdf(z);
+    if (!(phi > 0) || outOfWindow(z)) return 0;
+    const q = qf(normCdf(z));
+    if (!Number.isFinite(q)) return NaN;
+    const d = q - meanT;
+    return d * d * phi;
+  };
+  const varT = simpsonOverZ(varIntegrand, m, T);
+  const varHalf = simpsonOverZ(varIntegrand, m, T / 2);
   const LIMIT = 1e8;
-  if (!Number.isFinite(mu) || Math.abs(mu) > LIMIT) return { mean: null, sd: null };
+  if (!Number.isFinite(varT) || varT < 0) return { mean: null, sd: null };
+  const varScale = Math.max(1, Math.abs(varT));
+  if (!Number.isFinite(varHalf) || Math.abs(varT - varHalf) > 0.25 * varScale) {
+    return { mean: null, sd: null };
+  }
+  const sd = Math.sqrt(varT);
   if (!Number.isFinite(sd) || sd > LIMIT) return { mean: null, sd: null };
-  return { mean: mu, sd };
+  if (!Number.isFinite(meanT) || Math.abs(meanT) > LIMIT) return { mean: null, sd: null };
+  return { mean: meanT, sd };
 }
 
 /** Euler–Mascheroni constant, exported for callers that need it. */

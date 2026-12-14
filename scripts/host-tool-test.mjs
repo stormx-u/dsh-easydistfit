@@ -142,13 +142,219 @@ check('3 datasets', result?.datasets?.length === 3, String(result?.datasets?.len
 check('ranking per dataset', result?.ranking?.length === 12, String(result?.ranking?.length))
 check('best filled', Boolean(result?.best?.['木材']?.distName), JSON.stringify(result?.best?.['木材']))
 check('markdown non-trivial', (result?.markdown ?? '').split('\n').length > 20, String((result?.markdown ?? '').split('\n').length))
+check(
+  'markdown has CvM and chi-square p columns',
+  (result?.markdown ?? '').includes('| CvM p |') && (result?.markdown ?? '').includes('| χ² p |'),
+  (result?.markdown ?? '').split('\n').find((line) => line.includes('CvM')) ?? '',
+)
+check('markdown never says 接受', !(result?.markdown ?? '').includes('接受'), (result?.markdown ?? '').slice(-160))
+check(
+  'rows carry a classic (parameter-known) p next to the calibrated one',
+  result?.rows?.some((r) => !r.na && Number.isFinite(r.tests?.ks?.classicP)) &&
+    result.rows.every(
+      (r) =>
+        r.na ||
+        Object.values(r.tests || {}).every(
+          (t) =>
+            (t.classicP === null || (Number.isFinite(t.classicP) && t.classicP >= 0 && t.classicP <= 1)) &&
+            typeof t.classicBasis === 'string' &&
+            t.classicBasis.length > 0,
+        ),
+    ),
+  JSON.stringify(result?.rows?.find((r) => !r.na)?.tests?.ks),
+)
+check(
+  'markdown shows classic p in parentheses on at least one cell',
+  (result?.markdown ?? '').includes('(经典') || /\d\.\d{3} \(\d\.\d{3}\)/.test(result?.markdown ?? ''),
+  (result?.markdown ?? '').split('\n').find((line) => line.startsWith('| 1 |')) ?? '',
+)
+check(
+  'classic p values do not drive the verdict (A-D classic only for normal)',
+  result.rows.every((r) => r.na || r.distId === 'normal' || r.tests?.ad?.classicP === null),
+  JSON.stringify(result?.rows?.filter((r) => !r.na).map((r) => [r.distId, r.tests?.ad?.classicP])),
+)
 
 const rendered = tool.output.render({}, result)
 check('render first part is text', rendered?.[0]?.type === 'text' && rendered[0].text.startsWith('###'), rendered?.[0]?.type)
-check('render carries json', rendered?.[1]?.type === 'json')
+check(
+  'render is text-only (no json block)',
+  rendered?.length === 1 && rendered.every((b) => b?.type === 'text'),
+  JSON.stringify(rendered?.map((b) => b?.type)),
+)
+check('schema declares mcRefit', tool?.parameters?.properties?.mcRefit?.type === 'boolean')
+check(
+  'schema defaults tests to all four',
+  JSON.stringify(tool?.parameters?.properties?.tests?.default) === JSON.stringify(['ks', 'ad', 'cvm', 'chi2']),
+  JSON.stringify(tool?.parameters?.properties?.tests?.default),
+)
+check('schema defaults B to 999', tool?.parameters?.properties?.B?.default === 999, String(tool?.parameters?.properties?.B?.default))
+check(
+  'schema defaults mcRefit to true',
+  tool?.parameters?.properties?.mcRefit?.default === true,
+  String(tool?.parameters?.properties?.mcRefit?.default),
+)
+check('schema defaults alpha to 0.05', tool?.parameters?.properties?.alpha?.default === 0.05, String(tool?.parameters?.properties?.alpha?.default))
+check(
+  'schema defaults budgetMs to 2500',
+  tool?.parameters?.properties?.budgetMs?.default === 2500,
+  String(tool?.parameters?.properties?.budgetMs?.default),
+)
+
+/* -------------------------------- default caliber: MC bootstrap with refit -- */
+check('default run is calibrated by MC', result?.calibration?.method === 'mc', JSON.stringify(result?.calibration))
+check(
+  'default run reports an effective B',
+  typeof result?.calibration?.B === 'number' && result.calibration.B > 0,
+  JSON.stringify(result?.calibration),
+)
+check('default run reports the target B', result?.calibration?.targetB === 999, JSON.stringify(result?.calibration))
+check('default run reports the 2500ms budget', result?.calibration?.budgetMs === 2500, JSON.stringify(result?.calibration))
+check('default run refits every replicate', result?.calibration?.refit === true, JSON.stringify(result?.calibration))
+check(
+  'default markdown names the caliber and effective B',
+  (result?.markdown ?? '').includes('参数自助校准') && (result?.markdown ?? '').includes('实际生效 B='),
+  (result?.markdown ?? '').slice(-220),
+)
+check(
+  'default markdown warns non-rejection is not proof',
+  (result?.markdown ?? '').includes('不拒绝') && (result?.markdown ?? '').includes('多重检验'),
+  (result?.markdown ?? '').slice(-320),
+)
+
+const row0 = result?.rows?.[0]
+check(
+  'row carries verdict and calibration',
+  typeof row0?.verdict === 'string' && Boolean(row0?.calibration),
+  JSON.stringify(row0?.calibration),
+)
+check(
+  'row verdict is one of the documented words',
+  ['拒绝', '不拒绝', '部分拒绝', '无法判定', '—'].includes(row0?.verdict),
+  row0?.verdict,
+)
+const ks0 = row0?.tests?.ks
+check(
+  'test entry has the calibrated decision shape',
+  Boolean(ks0) &&
+    typeof ks0.stat === 'number' &&
+    typeof ks0.p === 'number' &&
+    ks0.method === 'mc' &&
+    ks0.calibrated === true &&
+    ['reject', 'noreject', 'undecided'].includes(ks0.decision),
+  JSON.stringify(ks0),
+)
+check('best carries a verdict', typeof result?.best?.['木材']?.verdict === 'string', JSON.stringify(result?.best?.['木材']))
 
 const bad = await tool.execute({ data: 'only-label\nno numbers here' })
 check('empty input rejected', bad?.ok === false && typeof bad.error === 'string', JSON.stringify(bad).slice(0, 120))
+
+/* -------------------------------------------- asymptotic (B = 0) caliber -- */
+const asymptotic = await tool.execute({ data: csv, dists: ['normal'], tests: ['ks', 'cvm', 'chi2'], B: 0 })
+check(
+  'B=0 turns calibration off',
+  asymptotic?.calibration?.B === 0 &&
+    asymptotic.calibration.method === 'asymptotic' &&
+    asymptotic.calibration.refit === false,
+  JSON.stringify(asymptotic?.calibration),
+)
+check(
+  'asymptotic markdown states the caliber',
+  (asymptotic?.markdown ?? '').includes('渐近近似') && (asymptotic?.markdown ?? '').includes('未校准'),
+  (asymptotic?.markdown ?? '').slice(-200),
+)
+check(
+  'asymptotic verdicts never claim 不拒绝',
+  ['拒绝', '无法判定', '—'].includes(asymptotic?.rows?.[0]?.verdict),
+  asymptotic?.rows?.[0]?.verdict,
+)
+check(
+  'asymptotic tests are flagged uncalibrated',
+  asymptotic?.rows?.[0]?.tests?.ks?.calibrated === false &&
+    ['reject', 'undecided'].includes(asymptotic?.rows?.[0]?.tests?.ks?.decision),
+  JSON.stringify(asymptotic?.rows?.[0]?.tests?.ks),
+)
+
+/* ---------------------------------- parametric bootstrap (B > 0) options -- */
+const calibrated = await tool.execute({ data: csv, dists: ['normal'], tests: ['ks'], B: 99, mcRefit: true })
+check(
+  'calibrated run reports an effective B',
+  calibrated?.calibration?.method === 'mc' &&
+    calibrated.calibration.B > 0 &&
+    calibrated.calibration.B <= 99,
+  JSON.stringify(calibrated?.calibration),
+)
+check(
+  'calibrated run reports the target and refit',
+  calibrated?.calibration?.refit === true && calibrated.calibration.targetB === 99,
+  JSON.stringify(calibrated?.calibration),
+)
+check(
+  'calibrated markdown names the calibrated caliber',
+  (calibrated?.markdown ?? '').includes('参数自助校准') &&
+    (calibrated?.markdown ?? '').includes(`实际生效 B=${calibrated?.calibration?.B}`),
+  (calibrated?.markdown ?? '').slice(-200),
+)
+check(
+  'calibrated test entry is MC and calibrated',
+  calibrated?.rows?.[0]?.tests?.ks?.calibrated === true && calibrated?.rows?.[0]?.tests?.ks?.method === 'mc',
+  JSON.stringify(calibrated?.rows?.[0]?.tests?.ks),
+)
+check(
+  'calibrated render stays text-only',
+  tool.output.render({}, calibrated).every((b) => b?.type === 'text'),
+  JSON.stringify(tool.output.render({}, calibrated).map((b) => b?.type)),
+)
+
+/* --------------------------- exact reproducibility: budgetMs = 0 keeps B -- */
+const strict = await tool.execute({ data: csv, dists: ['normal'], tests: ['ks'], B: 99, budgetMs: 0 })
+check(
+  'budgetMs=0 keeps the requested B exactly',
+  strict?.calibration?.B === 99 && strict.calibration.targetB === 99 && strict.calibration.budgetMs === 0,
+  JSON.stringify(strict?.calibration),
+)
+
+const ignoredRefit = await tool.execute({ data: csv, dists: ['normal'], tests: ['ks'], B: 0, mcRefit: true })
+check(
+  'mcRefit is inert without B > 0',
+  ignoredRefit?.calibration?.B === 0 &&
+    ignoredRefit.calibration.refit === false &&
+    ignoredRefit.calibration.method === 'asymptotic',
+  JSON.stringify(ignoredRefit?.calibration),
+)
+
+const conservative = await tool.execute({ data: csv, dists: ['normal'], tests: ['ks'], B: 99, mcRefit: false })
+check(
+  'conservative bootstrap keeps refit off',
+  conservative?.calibration?.refit === false && conservative.calibration.method === 'mc',
+  JSON.stringify(conservative?.calibration),
+)
+check(
+  'conservative markdown says the p-values are conservative',
+  (conservative?.markdown ?? '').includes('仅重抽样') || (conservative?.markdown ?? '').includes('偏保守'),
+  (conservative?.markdown ?? '').slice(-200),
+)
+
+const calPrompt = buildPrompt({
+  alpha: 0.05,
+  tests: ['ks'],
+  chosen: ['normal'],
+  datasets: [],
+  ranking: [],
+  warnings: [],
+  calibration: {
+    method: 'mc',
+    B: 99,
+    targetB: 999,
+    refit: true,
+    pValues: 'parametric-bootstrap-calibrated',
+    note: '参数自助校准',
+  },
+})
+check(
+  'prompt forwards the calibration caliber',
+  calPrompt.includes('calibration') && calPrompt.includes('"B":99') && calPrompt.includes('"targetB":999'),
+  calPrompt.slice(-260),
+)
 
 /* ----------------------------------------------------------------- routes -- */
 const health = await call('/api/dsh-distfit/health', 'GET')
@@ -204,8 +410,16 @@ fakeSelection = { currentSelection: () => ({ provider: 'deepseek-official', mode
 
 const summary = {
   alpha: 0.05,
-  tests: ['ks', 'ad', 'chi2'],
+  tests: ['ks', 'ad', 'cvm', 'chi2'],
   chosen: ['normal', 'lognormal'],
+  calibration: {
+    method: 'mc',
+    B: 99,
+    targetB: 999,
+    refit: true,
+    pValues: 'parametric-bootstrap-calibrated',
+    note: '参数自助校准（实际生效 B=99，目标 999，已按耗时预算降档）',
+  },
   datasets: [
     {
       name: '木材',
@@ -234,8 +448,9 @@ const summary = {
       aic: 706.3,
       deltaAic: 0,
       weight: 0.383,
-      p: { ks: 0.958, ad: 0.712, chi2: 0.575 },
-      verdict: '接受',
+      p: { ks: 0.958, ad: 0.712, cvm: 0.634, chi2: 0.575 },
+      uncalibrated: [],
+      verdict: '不拒绝',
     },
   ],
   warnings: [],
@@ -253,6 +468,22 @@ check('prompt embeds numbers', prompt.includes('706.3') && prompt.includes('0.38
 check('prompt embeds the shape evidence', prompt.includes('"p50":20.5') || prompt.includes('p50'), String(prompt.length))
 check('prompt embeds support and pp deviation', prompt.includes('"support":"real"') || prompt.includes('support'), String(prompt.length))
 check('prompt embeds the histogram bins', prompt.includes('"lo":14'), String(prompt.length))
+check(
+  'prompt forwards the calibration block including targetB',
+  prompt.includes('"targetB":999') && prompt.includes('"refitEveryReplicate":true'),
+  String(prompt.length),
+)
+check(
+  'prompt states the new judgment wording (no 接受)',
+  prompt.includes('不拒绝') && prompt.includes('≠ 该分布正确') && prompt.includes('无法判定'),
+  String(prompt.length),
+)
+check('prompt warns about multiple testing', prompt.includes('10~15%'), String(prompt.length))
+check(
+  'prompt carries the uncalibrated test list',
+  prompt.includes('uncalibratedTests'),
+  String(prompt.length),
+)
 
 const explained = await explainFit({
   llm: fakeLlm,

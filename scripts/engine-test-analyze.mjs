@@ -19,7 +19,7 @@
  * is restricted).
  */
 
-import { analyze, DISTS, ksTest } from '../src/engine/index.js';
+import { analyze, DISTS, ksTest, mcNulls, verdictOf } from '../src/engine/index.js';
 import { normCdf, normInv, mulberry32 } from '../src/engine/special.js';
 import { SAMPLE_CSV } from '../src/client/ui/sample.js';
 
@@ -126,6 +126,7 @@ const TOP_KEYS = [
   'quantiles',
   'optimal',
   'warnings',
+  'calibration',
 ];
 ok(JSON.stringify(Object.keys(result)) === JSON.stringify(TOP_KEYS), 'top-level keys exactly match SPEC §2.6', JSON.stringify(Object.keys(result)));
 for (const k of ['datasets', 'rows', 'ranking', 'histograms', 'ecdf', 'curves', 'pp', 'qq', 'quantiles', 'optimal', 'warnings']) {
@@ -237,7 +238,27 @@ for (const r of convergedRows) {
     );
     ok(t.p >= 0 && t.p <= 1, `${r.dataset}/${r.distId}: tests.${tid}.p ∈ [0,1]`, t.p);
     ok(Number.isNaN(t.stat) === false, `${r.dataset}/${r.distId}: tests.${tid}.stat available`);
+    ok(
+      typeof t.calibrated === 'boolean' && ['reject', 'noreject', 'undecided'].includes(t.decision),
+      `${r.dataset}/${r.distId}: tests.${tid} carries calibrated + decision`,
+      JSON.stringify({ calibrated: t.calibrated, decision: t.decision }),
+    );
+    ok(
+      t.decision === 'undecided' || (t.decision === 'reject') === (t.p < 0.05),
+      `${r.dataset}/${r.distId}: tests.${tid}.decision is consistent with p vs α`,
+      JSON.stringify({ p: t.p, decision: t.decision }),
+    );
   }
+  ok(
+    r.calibration && ['mc', 'asymptotic'].includes(r.calibration.method) && Number.isFinite(r.calibration.B),
+    `${r.dataset}/${r.distId}: row carries calibration metadata`,
+    JSON.stringify(r.calibration),
+  );
+  ok(
+    ['拒绝', '不拒绝', '部分拒绝', '无法判定', '—'].includes(r.verdict),
+    `${r.dataset}/${r.distId}: row verdict is one of the documented labels`,
+    r.verdict,
+  );
 }
 ok(
   result.rows.every((r) => Object.values(r.tests).every((t) => t !== undefined && t !== null)),
@@ -490,8 +511,191 @@ ok(
 );
 
 /* ------------------------------------------------------------------ */
-/* summary                                                            */
+/* check 6 — calibrated defaults (re-fit MC), verdicts, mcNulls, budget */
 /* ------------------------------------------------------------------ */
+
+console.log('\n§2.7 check 6 — calibrated defaults: B>0 + mcRefit routes every test through mcNulls');
+
+const calRng = mulberry32(777001);
+const calData = new Array(80);
+for (let i = 0; i < calData.length; i++) calData[i] = calRng.nextGauss();
+
+const calOpts = {
+  dists: ['normal', 'gamma', 'weibull', 'gev'],
+  tests: ['ks', 'ad', 'cvm', 'chi2'],
+  alpha: 0.05,
+  B: 199,
+  bins: 0,
+  seed: 20260101,
+  maxDists: 4,
+  gridSize: 60,
+  mcRefit: true,
+  budgetMs: 0, // deterministic: no wall-clock cap
+};
+const cal = analyze([{ name: 'cal', values: calData }], calOpts);
+
+ok(cal.calibration && cal.calibration.method === 'mc', 'calibrated run reports out.calibration.method === "mc"', JSON.stringify(cal.calibration));
+ok(cal.calibration.targetB === 199, 'out.calibration.targetB echoes the requested B', cal.calibration.targetB);
+ok(cal.calibration.B > 0 && cal.calibration.B <= 199, 'out.calibration.B is the effective B (1 … 199)', cal.calibration.B);
+ok(cal.calibration.refit === true, 'out.calibration.refit === true when mcRefit is on');
+ok(
+  cal.rows.filter((r) => !r.na).every((r) => r.calibration.method === 'mc' && r.calibration.refit === true && r.calibration.B > 0),
+  'every fitted row is calibrated (mc + refit + effective B)',
+);
+for (const r of cal.rows.filter((x) => !x.na)) {
+  for (const [tid, t] of Object.entries(r.tests)) {
+    ok(t.method === 'mc' && t.calibrated === true, `${r.distId}/${tid}: calibrated, method "mc"`, JSON.stringify(t));
+    ok(t.decision === 'reject' || t.decision === 'noreject', `${r.distId}/${tid}: decision is decidable`, t.decision);
+    ok(Number.isFinite(t.crit), `${r.distId}/${tid}: MC critical value available`, t.crit);
+    // Classic (parameter-known) p-value is reported next to the calibrated one
+    // so users can line the number up with scipy/MATLAB; it must never be used
+    // for the verdict, but it must be present and labelled.
+    ok(
+      t.classicP === null || (typeof t.classicP === 'number' && t.classicP >= 0 && t.classicP <= 1),
+      `${r.distId}/${tid}: classicP is null or in [0,1]`,
+      t.classicP,
+    );
+    ok(
+      typeof t.classicBasis === 'string' && t.classicBasis.length > 0,
+      `${r.distId}/${tid}: classicBasis is labelled`,
+      t.classicBasis,
+    );
+    if (tid === 'ad') {
+      ok(
+        (r.distId === 'normal') === (typeof t.classicP === 'number'),
+        `${r.distId}/ad: classic A-D p only for the normal family`,
+        `${r.distId} classicP=${t.classicP}`,
+      );
+    }
+  }
+}
+// The classic K-S p must be exactly the plain Kolmogorov asymptotic formula —
+// the value MATLAB's kstest prints for a specified CDF.
+{
+  const kN = calData.length;
+  const classicKs = (D) => {
+    const lam = Math.sqrt(kN) * D;
+    let sum = 0;
+    for (let j = 1; j <= 200; j++) {
+      const term = Math.exp(-2 * j * j * lam * lam);
+      sum += j % 2 === 1 ? term : -term;
+      if (term < 1e-18) break;
+    }
+    return Math.min(Math.max(2 * sum, 0), 1);
+  };
+  const r = cal.rows.find((x) => !x.na && x.tests.ks);
+  const t = r.tests.ks;
+  ok(
+    Math.abs(t.classicP - classicKs(t.stat)) < 1e-9,
+    'classic K-S p equals the plain Kolmogorov asymptotic formula',
+    `${t.classicP} vs ${classicKs(t.stat)}`,
+  );
+}
+
+const calNormal = cal.rows.find((r) => r.distId === 'normal');
+ok(
+  calNormal && ['不拒绝', '部分拒绝'].includes(calNormal.verdict),
+  'the true family is not rejected overall (verdict 不拒绝/部分拒绝)',
+  calNormal && calNormal.verdict,
+);
+ok(
+  cal.rows.every((r) => r.na || ['拒绝', '不拒绝', '部分拒绝', '无法判定'].includes(r.verdict)),
+  'every fitted row has a documented verdict',
+);
+
+// determinism with an explicit B and no budget cap
+const cal2 = analyze([{ name: 'cal', values: calData }], calOpts);
+ok(JSON.stringify(cal.rows) === JSON.stringify(cal2.rows), 'same seed + B + data ⇒ identical calibrated rows (deterministic)');
+
+// mcNulls contract
+const nullDist = {
+  fit: (xs) => {
+    const n = xs.length;
+    let m = 0;
+    for (const v of xs) m += v;
+    m /= n;
+    let ss = 0;
+    for (const v of xs) ss += (v - m) * (v - m);
+    const sd = Math.sqrt(ss / (n - 1));
+    return { cdf: (v) => normCdf((v - m) / sd), quantile: (p) => m + sd * normInv(p) };
+  },
+};
+const nullFit = nullDist.fit(calData);
+const nulls = mcNulls(calData, nullFit.cdf, {
+  B: 99,
+  seed: 20260101,
+  quantileFn: nullFit.quantile,
+  refit: (sim) => nullDist.fit(sim).cdf,
+  stats: ['ks', 'ad', 'cvm', 'chi2'],
+  k: 2,
+});
+ok(nulls && nulls.B > 0 && nulls.B <= 99, 'mcNulls returns B = number of valid replicates', nulls && nulls.B);
+ok(typeof nulls.refitFails === 'number', 'mcNulls counts re-fit failures', nulls && nulls.refitFails);
+ok(nulls.refit === true, 'mcNulls reports that the batch was re-fitted', nulls && nulls.refit);
+ok(['B', 'budget'].includes(nulls.stopReason), 'mcNulls reports why it stopped', nulls && nulls.stopReason);
+for (const id of ['ks', 'ad', 'cvm', 'chi2']) {
+  const arr = nulls[id];
+  ok(arr instanceof Float64Array && arr.length === nulls.B, `mcNulls.${id} is a Float64Array of length B`, arr && arr.length);
+  let sorted = true;
+  for (let i = 1; i < arr.length; i++) if (arr[i] < arr[i - 1]) sorted = false;
+  ok(sorted, `mcNulls.${id} draws are sorted ascending`);
+}
+ok(
+  ksTest(calData, nullFit.cdf, { k: 2, alpha: 0.05, B: 0, nulls: nulls.ks, nullsCalibrated: true }).method === 'mc',
+  'per-test `nulls` short-circuits the per-test bootstrap',
+);
+// A null batch that was NOT re-fitted must never be reported as calibrated, and
+// must never hand out a "不拒绝" verdict (review finding R1).
+const uncal = ksTest(calData, nullFit.cdf, { k: 2, alpha: 0.05, B: 0, nulls: nulls.ks });
+ok(uncal.calibrated === false, 'nulls without the calibrated flag are reported as uncalibrated (R1)', JSON.stringify(uncal));
+ok(uncal.decision === 'reject' || uncal.decision === 'undecided', 'uncalibrated nulls only allow 拒绝/无法判定 (R1)', uncal.decision);
+const uncalNulls = mcNulls(calData, nullFit.cdf, {
+  B: 49,
+  seed: 7,
+  quantileFn: nullFit.quantile,
+  stats: ['ks'],
+  k: 2,
+});
+ok(uncalNulls && uncalNulls.refit === false, 'mcNulls(refit absent) reports refit:false', uncalNulls && uncalNulls.refit);
+const lazy = analyze([{ name: 'lazy', values: calData }], { ...calOpts, B: 99, mcRefit: false });
+ok(lazy.calibration.refit === false, 'analyze({mcRefit:false}) reports refit:false', JSON.stringify(lazy.calibration));
+ok(
+  lazy.rows.filter((r) => !r.na).every((r) => Object.values(r.tests).every((t) => t.calibrated === false)),
+  'analyze({mcRefit:false}) never claims calibrated tests',
+);
+ok(
+  lazy.rows.every((r) => r.verdict !== '不拒绝'),
+  'analyze({mcRefit:false}) never concludes 不拒绝',
+  lazy.rows.map((r) => r.verdict).join(','),
+);
+
+// verdictOf unit checks
+ok(verdictOf({ a: { decision: 'noreject' }, b: { decision: 'noreject' } }) === '不拒绝', 'verdictOf: all 不拒绝');
+ok(verdictOf({ a: { decision: 'reject' }, b: { decision: 'reject' } }) === '拒绝', 'verdictOf: all 拒绝');
+ok(verdictOf({ a: { decision: 'reject' }, b: { decision: 'noreject' } }) === '部分拒绝', 'verdictOf: mixed ⇒ 部分拒绝');
+ok(verdictOf({ a: { decision: 'undecided' }, b: { decision: 'undecided' } }) === '无法判定', 'verdictOf: undecided only ⇒ 无法判定');
+ok(verdictOf({}) === '—', 'verdictOf: no tests ⇒ —');
+
+// asymptotic path is honest: no "接受" and no decidable χ²
+const asy = analyze([{ name: 'asy', values: calData }], { ...calOpts, B: 0 });
+ok(asy.calibration.method === 'asymptotic' && asy.calibration.B === 0, 'B=0 reports the asymptotic calibration mode', JSON.stringify(asy.calibration));
+ok(
+  asy.rows.filter((r) => !r.na).every((r) => r.tests.chi2 === undefined || r.tests.chi2.decision === 'undecided'),
+  'asymptotic χ² never claims a decision',
+);
+ok(
+  asy.rows.every((r) => r.verdict !== '接受'),
+  'asymptotic path never says 接受 (不拒绝 is reserved for calibrated tests)',
+);
+
+// wall-clock budget: a tiny budget must still produce a usable batch
+const budgetT0 = Date.now();
+const squeezed = analyze([{ name: 'b', values: calData }], { ...calOpts, budgetMs: 150 });
+const budgetMs = Date.now() - budgetT0;
+ok(squeezed.calibration.B >= 1 && squeezed.calibration.B <= 199, 'budget-capped run still reports a positive effective B', squeezed.calibration.B);
+ok(budgetMs < 4000, 'budget-capped run finishes promptly', `${budgetMs} ms`);
+
+
 
 console.log('');
 if (failures.length) {

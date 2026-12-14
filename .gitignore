@@ -8,3 +8,7 @@ Thumbs.db
 docs/SPEC.md
 scripts/repair-generation.mjs
 scripts/probe-summary.mjs
+
+# dev-only scratch: probes and the SciPy/Statsmodels cross-check harness
+scripts/probe-*.mjs
+scripts/verify-py/

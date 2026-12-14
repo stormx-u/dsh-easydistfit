@@ -55,6 +55,7 @@ export const CSS = `
   background: var(--df-bg);
   height: 100%;
   overflow: auto;
+  position: relative;
   font-size: 13px;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
@@ -457,6 +458,30 @@ export const CSS = `
   .df-export-body { grid-template-columns: minmax(0, 1fr); }
   .df-export-pane { max-height: none; }
   .df-export-templates { grid-template-columns: 1fr; }
+}
+
+/* ---- file intake ---------------------------------------------------------- */
+.df-import-note {
+  display: block; margin: 0 0 12px; padding: 7px 11px;
+  border: 1px solid var(--df-border); border-radius: var(--df-radius-sm);
+  background: var(--df-surface-2); color: var(--df-fg-2);
+  font-size: 12px; line-height: 1.5;
+}
+.df-import-note-error {
+  color: var(--df-warn);
+  border-color: color-mix(in srgb, var(--df-warn) 34%, var(--df-border));
+  background: color-mix(in srgb, var(--df-warn) 9%, var(--df-surface));
+}
+.df-import-warn { color: var(--df-fg-3); }
+/* Drop hint: a dashed frame over the whole panel while a file hovers it. */
+.df-root-drop::after {
+  content: '松开即可导入 .xlsx / .xlsm / .csv';
+  position: absolute; inset: 6px;
+  display: flex; align-items: center; justify-content: center;
+  border: 2px dashed var(--df-accent); border-radius: 14px;
+  background: color-mix(in srgb, var(--df-accent) 7%, transparent);
+  color: var(--df-accent); font-size: 14px; font-weight: 600;
+  pointer-events: none; z-index: 40;
 }
 
 @media (prefers-reduced-motion: reduce) {

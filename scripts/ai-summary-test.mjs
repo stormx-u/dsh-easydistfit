@@ -46,6 +46,55 @@ check('digest ranks families', (summary?.ranking?.length ?? 0) >= 6, String(summ
 check('digest carries alpha', summary?.alpha === 0.05, String(summary?.alpha))
 check('digest carries candidate ids', summary?.chosen?.length === chosen.length, String(summary?.chosen?.length))
 check(
+  'digest picks up the engine calibration by default',
+  typeof summary?.calibration?.B === 'number' && String(summary.calibration.pValues ?? '').length > 0,
+  JSON.stringify(summary?.calibration),
+)
+
+const calibrated = buildAiSummary(result, table.columns, chosen, 0.05, { B: 199, mcRefit: true })
+check(
+  'calibrated digest names the calibrated caliber',
+  calibrated?.calibration?.B === 199 &&
+    calibrated.calibration.refit === true &&
+    String(calibrated.calibration.pValues).includes('calibrated') &&
+    String(calibrated.calibration.note).includes('参数自助校准'),
+  JSON.stringify(calibrated?.calibration),
+)
+
+const conservative = buildAiSummary(result, table.columns, chosen, 0.05, { B: 199, mcRefit: false })
+check(
+  'plain bootstrap digest says conservative',
+  conservative?.calibration?.B === 199 &&
+    conservative.calibration.refit === false &&
+    String(conservative.calibration.pValues).includes('conservative'),
+  JSON.stringify(conservative?.calibration),
+)
+
+const asymptotic = buildAiSummary(result, table.columns, chosen, 0.05, { B: 0, mcRefit: false })
+check(
+  'asymptotic digest names asymptotic p-values',
+  asymptotic?.calibration?.B === 0 &&
+    asymptotic.calibration.method === 'asymptotic' &&
+    String(asymptotic.calibration.pValues).includes('asymptotic') &&
+    String(asymptotic.calibration.note).includes('无法判定'),
+  JSON.stringify(asymptotic?.calibration),
+)
+
+const engineShape = buildAiSummary(result, table.columns, chosen, 0.05, {
+  method: 'mc',
+  B: 99,
+  targetB: 999,
+  refit: true,
+})
+check(
+  'engine-shaped calibration keeps the effective and target B',
+  engineShape?.calibration?.B === 99 &&
+    engineShape.calibration.targetB === 999 &&
+    String(engineShape.calibration.note).includes('降档') &&
+    String(engineShape.calibration.note).includes('不拒绝'),
+  JSON.stringify(engineShape?.calibration),
+)
+check(
   'every dataset has descriptive stats',
   (summary?.datasets ?? []).every((dataset) => Number.isFinite(dataset.stats?.mean) && Number.isFinite(dataset.stats?.sd)),
   JSON.stringify(summary?.datasets?.[0]),
@@ -59,7 +108,14 @@ check(
 )
 check(
   'every ranking row has a verdict',
-  (summary?.ranking ?? []).every((row) => ['接受', '部分拒绝', '拒绝', '无检验', '未收敛'].includes(row.verdict)),
+  (summary?.ranking ?? []).every((row) =>
+    ['拒绝', '不拒绝', '部分拒绝', '无法判定', '—', '无检验', '未收敛'].includes(row.verdict),
+  ),
+  JSON.stringify((summary?.ranking ?? []).map((row) => row.verdict)),
+)
+check(
+  'the digest never says 接受',
+  !JSON.stringify(summary?.ranking ?? []).includes('接受'),
   JSON.stringify((summary?.ranking ?? []).map((row) => row.verdict)),
 )
 check(

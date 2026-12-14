@@ -24,7 +24,8 @@
 
 import { DISTS } from './distributions.js';
 import { describe, histogram, ecdf, quantile, sortNumbers, quantileMoments } from './stats.js';
-import { TESTS, TEST_IDS } from './tests.js';
+import { analyticMoments } from './moments.js';
+import { TESTS, TEST_IDS, mcNulls } from './tests.js';
 
 /* ------------------------------------------------------------------ */
 /* defaults                                                           */
@@ -32,21 +33,40 @@ import { TESTS, TEST_IDS } from './tests.js';
 
 /**
  * Documented `analyze` defaults. Any field may be overridden via `options`.
+ *
+ * `B`/`mcRefit` select the p-value machinery:
+ *  - `B > 0, mcRefit:true` (default) — Lilliefors-style parametric bootstrap:
+ *    every replicate is re-fitted, so the null distribution matches the
+ *    composite hypothesis and the p-values are calibrated.
+ *  - `B > 0, mcRefit:false` — bootstrap from the fitted distribution without
+ *    re-fitting: cheaper, but conservative (same defect as the asymptotic path).
+ *  - `B = 0` — classic asymptotic formulas; see `tests.js` for their measured
+ *    bias (KS/CvM conservative, AD is a composite-NORMAL formula, χ² df
+ *    approximation). Results then carry `calibrated:false` and most verdicts
+ *    become "无法判定".
+ *
+ * `budgetMs` caps the wall time spent on the Monte-Carlo null batches across
+ * the whole call; the effective B is reduced (never below 99) and reported per
+ * row in `row.calibration.B` plus `out.warnings[].reason === 'budget'`.
+ * A non-positive budget disables the cap.
+ *
  * @type {{
  *   dists: string[], tests: string[], alpha: number, B: number, bins: number,
- *   seed: number, maxDists: number, gridSize: number, mcRefit: boolean
+ *   seed: number, maxDists: number, gridSize: number, mcRefit: boolean,
+ *   budgetMs: number
  * }}
  */
 export const ANALYZE_DEFAULTS = Object.freeze({
   dists: Object.freeze([]), // [] => every supported family
   tests: Object.freeze(['ks', 'ad', 'cvm', 'chi2']),
   alpha: 0.05,
-  B: 0, // Monte-Carlo replicates, 0 => asymptotic p-values only
+  B: 999, // Monte-Carlo replicates (calibrated null draws)
   bins: 0, // histogram bins, 0 => Freedman–Diaconis auto
   seed: 20260101,
   maxDists: 12, // guard: how many families to fit per dataset
   gridSize: 240, // curve resolution
-  mcRefit: false, // MC re-fits every replicate (calibrated composite p-values)
+  mcRefit: true, // MC re-fits every replicate (calibrated composite p-values)
+  budgetMs: 2500, // wall-time budget for the MC nulls, <=0 => no cap
 });
 
 /** Quantile-table probabilities (SPEC §2.6). */
@@ -207,6 +227,38 @@ function buildGrid(xSorted, used, gridSize) {
 }
 
 /* ------------------------------------------------------------------ */
+/* calibration / verdict helpers                                       */
+/* ------------------------------------------------------------------ */
+
+/** Monotonic millisecond clock (browser and Node). */
+function nowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/**
+ * Family-level verdict from the per-test decisions.
+ *
+ * Only DECIDABLE tests count: a calibrated (re-fit Monte-Carlo) test, or the
+ * asymptotic fallbacks that stay one-sided valid (a KS/CvM rejection, AD for
+ * the normal family). "接受" is never used — a goodness-of-fit test can only
+ * fail to reject a family, never accept it.
+ *
+ * @param {Record<string, {decision?:string}>} tests per-test result objects
+ * @returns {'拒绝'|'不拒绝'|'部分拒绝'|'无法判定'|'—'}
+ */
+export function verdictOf(tests) {
+  const entries = tests && typeof tests === 'object' ? Object.values(tests) : [];
+  const decided = entries.filter((t) => t && (t.decision === 'reject' || t.decision === 'noreject'));
+  if (!decided.length) return entries.length ? '无法判定' : '—';
+  const rejects = decided.filter((t) => t.decision === 'reject').length;
+  if (rejects === 0) return '不拒绝';
+  if (rejects === decided.length) return '拒绝';
+  return '部分拒绝';
+}
+
+/* ------------------------------------------------------------------ */
 /* analyze                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -235,6 +287,10 @@ export function analyze(datasets, options = {}) {
   const seed = Math.floor(Number(o.seed) || ANALYZE_DEFAULTS.seed);
   const gridSize = Number(o.gridSize) || ANALYZE_DEFAULTS.gridSize;
   const mcRefit = Boolean(o.mcRefit);
+  const budgetRaw = Number(o.budgetMs);
+  const budgetMs = Number.isFinite(budgetRaw) ? budgetRaw : ANALYZE_DEFAULTS.budgetMs;
+  // Remaining wall-time for the Monte-Carlo null batches; Infinity = no cap.
+  let remainingMs = budgetMs > 0 ? budgetMs : Infinity;
 
   const wantedTests = (Array.isArray(o.tests) ? o.tests : ANALYZE_DEFAULTS.tests)
     .map((t) => String(t))
@@ -252,6 +308,11 @@ export function analyze(datasets, options = {}) {
     skippedFamilies.push(...families.slice(maxDists).map((d) => d.id));
     families = families.slice(0, maxDists);
   }
+
+  // The wall-time budget (budgetMs) is shared by every dataset; each dataset
+  // takes an equal share of whatever is left, and every family inside it gets
+  // the SAME effective B (see the per-dataset pre-pass below) so that the
+  // p-values of different families are directly comparable.
 
   const out = {
     datasets: [],
@@ -308,8 +369,72 @@ export function analyze(datasets, options = {}) {
       return;
     }
 
+    // ---- Monte-Carlo budget for THIS dataset -----------------------------
+    // The re-fit dominates the cost of a null replicate, and fitting the
+    // OBSERVED data is a poor proxy for it (a re-fit on smooth simulated
+    // quantiles is often several times cheaper), so the cost model is measured
+    // with a short warm-up batch per family. Every family then gets the SAME
+    // effective B: family p-values scored with B=70 and B=999 are not
+    // comparable, and the smallest B sets the p-value resolution.
+    const dsStart = nowMs();
+    const dsBudgetMs = Number.isFinite(remainingMs)
+      ? Math.max(60, remainingMs / Math.max(1, datasets.length - idx))
+      : Infinity;
+    const costPerRep = new Map();
+    let costSum = 0;
+    let commonB = Breps;
+    if (Breps > 0) {
+      const warmB = Math.min(8, Math.max(3, Math.floor(Breps / 100)));
+      for (const dist of families) {
+        if (!supportOk(dist.support, xs)) continue;
+        try {
+          const probe = dist.fit(xs, { seed });
+          if (!probe || !probe.converged) continue;
+          const pp = probe.params;
+          const cf = (v) => dist.cdf(v, pp);
+          const qf = (q) => dist.quantile(q, pp);
+          const rf = mcRefit
+            ? (simSorted) => {
+                try {
+                  const f2 = dist.fit(simSorted, { seed });
+                  if (!f2 || !f2.converged || !Number.isFinite(Number(f2.loglik))) return null;
+                  const p2 = f2.params;
+                  return (v) => dist.cdf(v, p2);
+                } catch {
+                  return null;
+                }
+              }
+            : undefined;
+          const tWarm = nowMs();
+          const warm = mcNulls(xs, cf, {
+            B: warmB,
+            seed: (seed + 17) >>> 0,
+            quantileFn: qf,
+            refit: rf,
+            stats: wantedTests,
+            k: Number(dist.k) || 0,
+            bins: binsOpt,
+            budgetMs: 0,
+          });
+          const warmMs = nowMs() - tWarm;
+          if (warm && warm.B > 0) {
+            const cost = Math.max(0.02, warmMs / warm.B);
+            costPerRep.set(dist.id, cost);
+            costSum += cost;
+          }
+        } catch {
+          /* cost model only */
+        }
+      }
+      if (Number.isFinite(dsBudgetMs) && costSum > 0) {
+        commonB = Math.max(99, Math.min(Breps, Math.floor(dsBudgetMs / costSum)));
+      }
+    }
+    let dsSpentMs = nowMs() - dsStart; // warm-up batches are part of the spend
+
     // ---- fit every family ----------------------------------------------
     const fitted = []; // { dist, params, fit }
+    const dsBudget = []; // effective B per family when the budget downgraded it
     for (const dist of families) {
       if (!supportOk(dist.support, xs)) {
         out.warnings.push({
@@ -367,18 +492,27 @@ export function analyze(datasets, options = {}) {
         tests: {},
       };
 
-      // Fitted-distribution implied moments (numeric quantile integration).
+      // Fitted-distribution implied moments: closed form when the family has
+      // one (moments.js); numeric quantile integration as the general fallback.
       try {
-        const qf = (p) => dist.quantile(p, params);
-        const mom = quantileMoments(qf, 1025);
-        row.mean = Number.isFinite(mom.mean) ? mom.mean : null;
-        row.sd = Number.isFinite(mom.sd) ? mom.sd : null;
+        const analytic = analyticMoments(dist.id, params);
+        if (analytic && Number.isFinite(analytic.mean) && Number.isFinite(analytic.sd)) {
+          row.mean = analytic.mean;
+          row.sd = analytic.sd;
+        } else {
+          const qf = (p) => dist.quantile(p, params);
+          const mom = quantileMoments(qf, 4097);
+          row.mean = Number.isFinite(mom.mean) ? mom.mean : null;
+          row.sd = Number.isFinite(mom.sd) ? mom.sd : null;
+        }
       } catch {
         row.mean = null;
         row.sd = null;
       }
 
-      // Goodness-of-fit tests — each one isolated so a failure only skips it.
+      // ---- goodness-of-fit: ONE shared calibrated null batch per family ----
+      // The four statistics are all scored on the same simulated replicates, so
+      // the expensive re-fit is paid once instead of once per test.
       const cdfFn = (v) => dist.cdf(v, params);
       const quantileFn = (p) => dist.quantile(p, params);
       const refitHook = mcRefit
@@ -393,6 +527,80 @@ export function analyze(datasets, options = {}) {
             }
           }
         : undefined;
+
+      let nulls = null;
+      let effB = 0;
+      let refitFails = 0;
+      if (Breps > 0) {
+        // Same B for every family (see the warm-up cost model above); the
+        // deadline is only a safety net for when the per-replicate cost was
+        // estimated too low, in which case the reported B is the effective one.
+        let planned = commonB;
+        let batchBudget = 0; // >0 => mcNulls stops itself when the time is up
+        if (Number.isFinite(dsBudgetMs)) {
+          const cost = costPerRep.get(dist.id) || 0.5;
+          const dsLeft = Math.max(20, dsBudgetMs - dsSpentMs);
+          batchBudget = Math.max(20, Math.min(dsLeft, cost * planned * 1.35));
+        }
+        const tBatch = nowMs();
+        try {
+          nulls = mcNulls(xs, cdfFn, {
+            B: planned,
+            seed,
+            quantileFn,
+            refit: refitHook,
+            stats: wantedTests,
+            k: row.k,
+            bins: binsOpt,
+            budgetMs: batchBudget,
+          });
+        } catch (err) {
+          out.warnings.push({
+            dataset: name,
+            distId: dist.id,
+            reason: `校准零分布生成失败：${err && err.message ? err.message : String(err)}`,
+          });
+          nulls = null;
+        }
+        const batchMs = nowMs() - tBatch;
+        dsSpentMs += batchMs;
+
+        if (nulls) {
+          effB = nulls.B;
+          refitFails = nulls.refitFails || 0;
+          if (effB < Breps) {
+            dsBudget.push(effB);
+          }
+          if (effB < 99) {
+            out.warnings.push({
+              dataset: name,
+              distId: dist.id,
+              reason: `有效 B=${effB} 偏低（耗时预算不足），p 值分辨率约 1/${effB + 1}`,
+            });
+          }
+          if (refitFails) {
+            out.warnings.push({
+              dataset: name,
+              distId: dist.id,
+              reason: `参数自助重拟合失败 ${refitFails} 档已丢弃（有效 B=${nulls.B}/${planned}）`,
+            });
+          }
+        } else {
+          out.warnings.push({
+            dataset: name,
+            distId: dist.id,
+            reason: '无法生成校准零分布，检验回退到渐近近似（未校准）',
+          });
+        }
+        if (nulls && !nulls.refit && Breps > 0) {
+          out.warnings.push({
+            dataset: name,
+            distId: dist.id,
+            reason: '参数自助未重拟合参数（mcRefit=false）：p 值对复合假设仍未校准，只作保守的拒绝证据',
+          });
+        }
+      }
+
       for (const id of wantedTests) {
         const testFn = TESTS[id];
         if (typeof testFn !== 'function') continue;
@@ -400,11 +608,13 @@ export function analyze(datasets, options = {}) {
           const res = testFn(xs, cdfFn, {
             k: row.k,
             alpha,
-            B: Breps,
+            B: 0, // the shared batch above already drew the null — never re-draw
             seed,
             bins: binsOpt,
             quantileFn,
-            refit: refitHook,
+            nulls: nulls && nulls[id] ? nulls[id] : undefined,
+            nullsCalibrated: Boolean(nulls && nulls.refit),
+            distId: dist.id,
           });
           if (res && res.method !== 'none' && Number.isFinite(res.p)) {
             row.tests[id] = {
@@ -413,6 +623,14 @@ export function analyze(datasets, options = {}) {
               crit: res.crit,
               pass: Boolean(res.pass),
               method: res.method,
+              calibrated: Boolean(res.calibrated),
+              decision: res.decision || 'undecided',
+              ...(res.bias ? { bias: res.bias } : {}),
+              // Classic (parameter-known) p-value kept for cross-tool comparison
+              // (scipy / MATLAB print this one); it never drives the verdict.
+              classicP: Number.isFinite(res.classicP) ? res.classicP : null,
+              classicBasis: res.classicBasis || 'none',
+              ...(id === 'chi2' && Number.isFinite(res.df) ? { df: res.df } : {}),
             };
           }
         } catch (err) {
@@ -424,8 +642,30 @@ export function analyze(datasets, options = {}) {
         }
       }
 
+      row.calibration = {
+        method: nulls ? 'mc' : 'asymptotic',
+        B: effB,
+        refit: Boolean(nulls && nulls.refit),
+        alpha,
+        tests: wantedTests.slice(),
+        refitFails,
+      };
+      row.verdict = verdictOf(row.tests);
+
       out.rows.push(row);
       fitted.push({ dist, params, row });
+    }
+
+    if (Number.isFinite(remainingMs)) {
+      remainingMs = Math.max(0, remainingMs - Math.max(0, nowMs() - dsStart));
+    }
+
+    if (dsBudget.length) {
+      out.warnings.push({
+        dataset: name,
+        distId: null,
+        reason: `耗时预算 ${budgetMs}ms：${dsBudget.length} 个族的有效 B 由 ${Breps} 降档至最少 ${Math.min(...dsBudget)}`,
+      });
     }
 
     // ---- AIC ranking ----------------------------------------------------
@@ -506,6 +746,20 @@ export function analyze(datasets, options = {}) {
     }
   });
 
+  // ---- overall calibration banner -------------------------------------
+  const scored = out.rows.filter((r) => !r.na && r.calibration);
+  const mcRows = scored.filter((r) => r.calibration.method === 'mc');
+  const effBs = mcRows.map((r) => r.calibration.B).filter((b) => Number.isFinite(b) && b > 0);
+  out.calibration = {
+    method: !mcRows.length ? 'asymptotic' : mcRows.length === scored.length ? 'mc' : 'mixed',
+    B: effBs.length ? Math.min(...effBs) : 0,
+    targetB: Breps,
+    refit: Boolean(mcRows.length && mcRows.some((r) => r.calibration.refit)),
+    alpha,
+    tests: wantedTests.slice(),
+    budgetMs: budgetMs > 0 ? budgetMs : 0,
+  };
+
   return out;
 }
 
@@ -527,5 +781,7 @@ function makeNaRow(dataset, dist, note) {
     na: true,
     note: note || 'fit-failed',
     tests: {},
+    calibration: null,
+    verdict: '—',
   };
 }

@@ -6,8 +6,9 @@
  *
  * Every test has the same contract (docs/DESIGN.md):
  *
- *   fn(xSorted, cdfFn, { k, alpha, B, seed, bins, quantileFn, refit })
- *     -> { stat, p, crit, pass, method }
+ *   fn(xSorted, cdfFn, { k, alpha, B, seed, bins, quantileFn, refit, nulls,
+ *                        distId })
+ *     -> { stat, p, crit, pass, method, calibrated, decision, bias? }
  *
  *   xSorted    ascending finite number[] — the sample
  *   cdfFn      x => F(x; fitted params), the CDF of the FITTED distribution
@@ -22,22 +23,46 @@
  *   refit      optional hook `sorted => cdfFn | null`: when supplied, each MC
  *              replicate is re-fitted and its own CDF is used for the null
  *              distribution ("refit MC", Lilliefors-style, see below)
+ *   nulls      optional sorted MC null draws already produced by `mcNulls` for
+ *              this test — skips the per-test simulation so the expensive
+ *              re-fits are shared by all tests of one fitted family
+ *   distId     fitted family id; the A-D asymptotic null only applies to
+ *              'normal', so other families cannot be decided from it
  *
  * `method` is `'asymptotic' | 'mc' | 'none'`; `'none'` means the sample was too
  * small / the CDF produced non-finite values and the test could not be run.
- * `pass` is `p >= alpha` (fail to reject the fitted distribution).
+ * `pass` is `p >= alpha` (raw p-value). `calibrated` says whether that p-value
+ * accounts for the estimated parameters, and `decision` is the conclusion that
+ * is actually supported: 'reject' | 'noreject' | 'undecided'.
  *
- * ## Composite-hypothesis conservatism (IMPORTANT)
+ * ## Composite hypothesis: calibration matters (IMPORTANT)
  *
- * The fitted parameters are estimated from the same sample the test is applied
- * to. Asymptotic p-values (and the default parametric bootstrap, which does NOT
- * re-fit the simulated samples) therefore assume the parameters were known in
- * advance, which they were not: the fitted-parameter Kolmogorov statistic is
- * only ≈0.65× the known-parameter statistic, so the reported p-value is far too
- * large (simulated N(0,1) samples fitted as normal give a mean KS p ≈ 0.80
- * instead of ≈0.5). Treat asymptotic KS/AD/CvM p-values as optimistic indicators,
- * use AIC/BIC for ranking, and pass `refit` (exposed by `analyze(..., {mcRefit:
- * true})`) for a calibrated Monte-Carlo p-value when it matters.
+ * The parameters are estimated from the same sample the test is applied to, so
+ * the null distribution of every statistic differs from the textbook one that
+ * assumes the parameters were known in advance. Measured behaviour of the
+ * asymptotic path (B = 0) over 23 families:
+ *   - K-S (Stephens simple-null correction) and CvM (Csörgő–Faraway simple-null
+ *     CDF) are badly conservative: mean p ≈ 0.6…0.9 instead of 0.5 and they
+ *     almost never reject (0…1 % at α = 0.05).
+ *   - A-D: the D'Agostino–Stephens formula is the COMPOSITE-NORMAL null. Applied
+ *     to the other families it is off in both directions (uniform ≈100 % false
+ *     rejections, gpd ≈75 %, χ² ≈61 %, exponential ≈28 %, …, while gev/burr/beta
+ *     are conservative).
+ *   - χ² with df = bins − 1 − k is a rough approximation (acceptable for most
+ *     families, ≈23 % false rejections for the 4-parameter beta).
+ *
+ * A p-value only supports a decision when it is CALIBRATED, i.e. produced by a
+ * parametric bootstrap that re-fits every simulated sample (`refit`,
+ * Lilliefors-style). Results therefore carry `calibrated` and `decision`:
+ *   - method 'mc' + calibrated : p < alpha => 'reject', else 'noreject';
+ *   - asymptotic K-S / CvM     : the p-value is conservative (an upper bound),
+ *                                so p < alpha => 'reject' is still valid, but
+ *                                p >= alpha => 'undecided' (never "accept");
+ *   - asymptotic A-D           : 'reject'/'noreject' only when opts.distId is
+ *                                'normal' (its native composite null), other
+ *                                families => 'undecided';
+ *   - asymptotic χ²            : 'undecided' (approximation, not a bound).
+ * `analyze(..., { mcRefit: true })` (the default) yields calibrated p-values.
  */
 
 import { mulberry32, gammaIncompleteQ, lgamma } from './special.js';
@@ -72,7 +97,33 @@ function replicates(opts) {
   return b > 0 ? Math.min(b, 100000) : 0;
 }
 
+/** Monotonic millisecond clock (browser and Node). */
+function nowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 /** Type-7 (linear) quantile of an already sorted numeric array. */
+/**
+ * Ascending copy of `x` (the statistic functions below need an ordered sample).
+ * Already-sorted input is returned as-is (O(n) check), so callers that hold a
+ * sorted sample pay nothing; unsorted input is copied + sorted instead of
+ * silently producing a wrong statistic.
+ *
+ * @param {number[]} x sample, order irrelevant
+ * @returns {number[]} ascending sample (may be the same array)
+ */
+function asSorted(x) {
+  const arr = Array.isArray(x) ? x : [];
+  for (let i = 1; i < arr.length; i++) {
+    if (arr[i - 1] > arr[i]) {
+      return arr.slice().sort((a, b) => a - b);
+    }
+  }
+  return arr;
+}
+
 function sortedQuantile(sorted, p) {
   const n = sorted.length;
   if (!n) return NaN;
@@ -123,8 +174,16 @@ function mcDraws(xSorted, cdfFn, opts, salt, statFn) {
     sim.sort((a, c) => a - c);
     let cdf = cdfFn;
     if (refit) {
-      const fittedCdf = refit(sim.slice());
-      if (typeof fittedCdf === 'function') cdf = fittedCdf;
+      // A replicate whose re-fit fails is DROPPED, exactly like mcNulls: scoring
+      // it against the observed fit would mix an un-refit null into the batch.
+      let fitted = null;
+      try {
+        fitted = refit(sim.slice());
+      } catch (err) {
+        fitted = null;
+      }
+      if (typeof fitted !== 'function') continue;
+      cdf = fitted;
     }
     const d = statFn(sim, cdf);
     if (Number.isFinite(d)) draws[good++] = d;
@@ -143,6 +202,174 @@ function mcResult(stat, draws, alpha) {
   const p = (greater + 1) / (B + 1);
   const crit = sortedQuantile(draws, 1 - alpha);
   return { p, crit };
+}
+
+/** Decision supported by a calibrated p-value. */
+function decisionOf(p, alpha) {
+  return p < alpha ? 'reject' : 'noreject';
+}
+
+/**
+ * Classic (parameter-known / asymptotic) p-value reported NEXT TO the
+ * calibrated one.
+ *
+ * scipy (`kstest`, `cramervonmises`, `chisquare`), MATLAB (`kstest`, `chi2gof`)
+ * and other packages publish this p-value: it is valid when the distribution
+ * parameters are fully specified by the null hypothesis, and conservative
+ * whenever they were estimated from the same sample. It is kept as a reference
+ * so a user comparing tools can line the numbers up; it never drives the
+ * 不拒绝/拒绝 verdict (the calibrated p-value does).
+ */
+function classicOf(p, basis) {
+  return {
+    classicP: Number.isFinite(p) ? clamp01(p) : null,
+    classicBasis: basis,
+  };
+}
+
+/**
+ * Result for a test whose p-value comes from a shared MC null batch.
+ *
+ * A null batch that was generated WITHOUT re-fitting the parameters on each
+ * replicate is NOT calibrated for the composite hypothesis (it only shares the
+ * fitted parameters), so callers must say so: `calibrated` defaults to false and
+ * the decision is then limited to `reject` (conservative) or `undecided`.
+ */
+function mcDecisionResult(stat, nulls, alpha, calibrated = false, classic = null) {
+  const { p, crit } = mcResult(stat, nulls, alpha);
+  const cal = Boolean(calibrated);
+  return {
+    stat,
+    p,
+    crit,
+    pass: p >= alpha,
+    method: 'mc',
+    calibrated: cal,
+    decision: cal ? decisionOf(p, alpha) : p < alpha ? 'reject' : 'undecided',
+    bias: cal ? undefined : 'not-refit',
+    ...(classic || {}),
+  };
+}
+
+/**
+ * Batched parametric-bootstrap null draws, shared by every test of one fitted
+ * family.
+ *
+ * One simulated sample of size n per replicate, drawn from the fitted
+ * distribution via its quantile function. When `refit` is supplied the sample is
+ * re-fitted and the RE-FITTED CDF is used to compute the statistic — that is
+ * what makes the resulting p-value calibrated for a composite hypothesis
+ * (Lilliefors-style). All requested statistics are evaluated on the SAME
+ * replicate, so the (expensive) re-fit is paid once instead of once per test.
+ *
+ * @param {number[]} xSorted observed sample (only its length / bins matter here)
+ * @param {(x:number)=>number} cdfFn fitted CDF of the observed sample
+ * @param {{B?:number, seed?:number, quantileFn?:Function, refit?:Function,
+ *          stats?:string[], k?:number, bins?:number, budgetMs?:number}} [opts]
+ *          `budgetMs > 0` stops the batch between replicates once that much
+ *          wall time has passed (a re-fit can be slow and data-dependent).
+ * @returns {null | {B:number, refitFails:number, refit:boolean,
+ *          stopReason:'B'|'budget', ks?:Float64Array, ad?:Float64Array,
+ *          cvm?:Float64Array, chi2?:Float64Array}} sorted null draws per
+ *          requested test, or null when MC is impossible. `refit` reports
+ *          whether the batch was re-fitted per replicate — only then is the
+ *          resulting p-value calibrated for a composite hypothesis.
+ */
+export function mcNulls(xSorted, cdfFn, opts = {}) {
+  const B = replicates(opts);
+  const quantileFn = opts && opts.quantileFn;
+  const n = Array.isArray(xSorted) ? xSorted.length : 0;
+  if (!(B > 0) || typeof quantileFn !== 'function' || n < 2) return null;
+
+  const seed = Number(opts && opts.seed) || DEFAULT_SEED;
+  const refit = typeof (opts && opts.refit) === 'function' ? opts.refit : null;
+  const wanted = new Set(
+    (Array.isArray(opts && opts.stats) ? opts.stats : TEST_IDS).map((s) => String(s)),
+  );
+  // The chi-square cells are frozen on the observed sample (equal-probability
+  // bins of the fitted CDF) and every replicate is scored against them.
+  const plan = wanted.has('chi2') ? chi2Plan(xSorted, opts) : null;
+  if (wanted.has('chi2') && !plan) wanted.delete('chi2');
+
+  // Hard wall-clock stop: a re-fit on some families is slow and unpredictable,
+  // so the caller passes a per-batch budget and we stop between replicates.
+  const budgetMs = Math.max(0, Number(opts && opts.budgetMs) || 0);
+  const deadline = budgetMs > 0 ? nowMs() + budgetMs : Infinity;
+
+  const rand = mulberry32((seed + 909) >>> 0);
+  const acc = { ks: [], ad: [], cvm: [], chi2: [] };
+  const sim = new Array(n);
+  let good = 0;
+  let refitFails = 0;
+  let budgetHit = false;
+
+  for (let b = 0; b < B; b++) {
+    if (nowMs() > deadline) {
+      budgetHit = true;
+      break;
+    }
+    const before = acc.ks.length + acc.ad.length + acc.cvm.length + acc.chi2.length;
+    let okSim = true;
+    for (let i = 0; i < n; i++) {
+      const v = quantileFn(rand());
+      if (!Number.isFinite(v)) {
+        okSim = false;
+        break;
+      }
+      sim[i] = v;
+    }
+    if (!okSim) continue;
+    sim.sort((a, c) => a - c);
+
+    let cdf = cdfFn;
+    if (refit) {
+      // A replicate whose re-fit fails is DROPPED: scoring it against the
+      // observed fit would mix a conservative (un-refit) null into the batch.
+      let fitted = null;
+      try {
+        fitted = refit(sim.slice());
+      } catch (err) {
+        fitted = null;
+      }
+      if (typeof fitted !== 'function') {
+        refitFails++;
+        continue;
+      }
+      cdf = fitted;
+    }
+
+    if (wanted.has('ks')) {
+      const s = ksStatistic(sim, cdf);
+      if (Number.isFinite(s)) acc.ks.push(s);
+    }
+    if (wanted.has('ad')) {
+      const s = adStatistic(sim, cdf);
+      if (Number.isFinite(s)) acc.ad.push(s);
+    }
+    if (wanted.has('cvm')) {
+      const s = cvmStatistic(sim, cdf);
+      if (Number.isFinite(s)) acc.cvm.push(s);
+    }
+    if (wanted.has('chi2') && plan) {
+      const counts = binCounts(sim, plan.edges);
+      const s = chi2StatWithCdf(plan, counts, cdf).stat;
+      if (Number.isFinite(s)) acc.chi2.push(s);
+    }
+    if (acc.ks.length + acc.ad.length + acc.cvm.length + acc.chi2.length > before) good++;
+  }
+
+  if (!good) return null;
+  const out = {
+    B: good,
+    refitFails,
+    refit: Boolean(refit),
+    stopReason: budgetHit ? 'budget' : 'B',
+  };
+  for (const id of TEST_IDS) {
+    if (!wanted.has(id) || !acc[id].length) continue;
+    out[id] = Float64Array.from(acc[id]).sort();
+  }
+  return out;
 }
 
 /**
@@ -180,17 +407,18 @@ function invertCritical(pOf, alpha, lo, hi) {
 
 /**
  * Two-sided Kolmogorov–Smirnov statistic D = max(D⁺, D⁻).
- * @param {number[]} xSorted ascending sample
+ * @param {number[]} xSorted sample (sorted internally when needed)
  * @param {(x:number)=>number} cdfFn fitted CDF
  * @returns {number} D (NaN when the CDF is not finite somewhere)
  */
 export function ksStatistic(xSorted, cdfFn) {
-  const n = xSorted.length;
+  const xs = asSorted(xSorted);
+  const n = xs.length;
   if (!n) return NaN;
   let dPlus = 0;
   let dMinus = 0;
   for (let i = 0; i < n; i++) {
-    const F = cdfFn(xSorted[i]);
+    const F = cdfFn(xs[i]);
     if (!Number.isFinite(F)) return NaN;
     const Fc = clamp01(F);
     const up = (i + 1) / n - Fc;
@@ -254,23 +482,56 @@ export function ksTest(xSorted, cdfFn, opts = {}) {
   const stat = typeof cdfFn === 'function' && n >= 2 ? ksStatistic(xSorted, cdfFn) : NaN;
   if (!Number.isFinite(stat)) return none(stat, alpha, n);
 
+  // Classic reference: plain Kolmogorov asymptotic p-value — the number MATLAB's
+  // kstest prints for a specified CDF. (scipy additionally offers the exact
+  // small-sample distribution; the two differ by ≲0.02 for n ≤ 100.)
+  const sqrtN = Math.sqrt(n);
+  const classic = classicOf(ksPValue(sqrtN * stat), 'kolmogorov-asymptotic');
+
+  const nulls = opts && opts.nulls;
+  if (nulls && nulls.length) {
+    return mcDecisionResult(
+      stat,
+      nulls,
+      alpha,
+      Boolean(opts && opts.nullsCalibrated),
+      classic,
+    );
+  }
+
   const draws = mcDraws(xSorted, cdfFn, opts, 101, ksStatistic);
   if (draws) {
     const { p, crit } = mcResult(stat, draws, alpha);
-    return { stat, p, crit, pass: p >= alpha, method: 'mc' };
+    const calibrated = typeof (opts && opts.refit) === 'function';
+    return {
+      stat,
+      p,
+      crit,
+      pass: p >= alpha,
+      method: 'mc',
+      calibrated,
+      decision: calibrated ? decisionOf(p, alpha) : 'undecided',
+      bias: calibrated ? undefined : 'conservative',
+      ...classic,
+    };
   }
 
-  // Stephens (1970) finite-n correction — the classic √n + 0.12 + 0.11/√n scale.
-  const sqrtN = Math.sqrt(n);
-  const lambda = (sqrtN + 0.12 + 0.11 / sqrtN) * stat;
-  const p = ksPValue(lambda);
-  const crit = invertCritical(
-    (d) => ksPValue((sqrtN + 0.12 + 0.11 / sqrtN) * d),
-    alpha,
-    0,
-    1,
-  );
-  return { stat, p, crit, pass: p >= alpha, method: 'asymptotic' };
+  // Asymptotic path: the classic Kolmogorov p-value is all we have, and on a
+  // composite hypothesis it is an upper bound — a rejection is still valid, a
+  // non-rejection is not evidence for the fitted family.
+  const p = ksPValue(sqrtN * stat);
+  const crit = invertCritical((d) => ksPValue(sqrtN * d), alpha, 0, 1);
+  return {
+    stat,
+    p,
+    crit,
+    pass: p >= alpha,
+    method: 'asymptotic',
+    calibrated: false,
+    decision: p < alpha ? 'reject' : 'undecided',
+    bias: 'conservative',
+    ...classic,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -280,16 +541,17 @@ export function ksTest(xSorted, cdfFn, opts = {}) {
 /**
  * Anderson–Darling statistic A² (uncorrected):
  *   A² = −n − (1/n) Σ_{i=1..n} (2i−1)·[ln F(x_i) + ln(1 − F(x_{n+1−i}))]
- * @param {number[]} xSorted ascending sample
+ * @param {number[]} xSorted sample (sorted internally when needed)
  * @param {(x:number)=>number} cdfFn fitted CDF
  */
 export function adStatistic(xSorted, cdfFn) {
-  const n = xSorted.length;
+  const xs = asSorted(xSorted);
+  const n = xs.length;
   if (!n) return NaN;
   let s = 0;
   for (let i = 0; i < n; i++) {
-    const lo = cdfFn(xSorted[i]);
-    const hi = cdfFn(xSorted[n - 1 - i]);
+    const lo = cdfFn(xs[i]);
+    const hi = cdfFn(xs[n - 1 - i]);
     if (!Number.isFinite(lo) || !Number.isFinite(hi)) return NaN;
     const a = clamp(lo, 1e-15, 1 - 1e-15);
     const b = clamp(1 - hi, 1e-15, 1 - 1e-15);
@@ -338,12 +600,46 @@ export function adTest(xSorted, cdfFn, opts = {}) {
   const stat = typeof cdfFn === 'function' && n >= 2 ? adStatistic(xSorted, cdfFn) : NaN;
   if (!Number.isFinite(stat)) return none(stat, alpha, n);
 
+  const isNormal = String((opts && opts.distId) || '') === 'normal';
+  // Classic reference: the D'Agostino–Stephens formula is the COMPOSITE-NORMAL
+  // null, so it is a classic p-value only for the normal family — every other
+  // family gets no classic number (MATLAB's adtest is normal-only as well).
+  const classic = classicOf(
+    isNormal ? adPValue(adCorrect(stat, n)) : NaN,
+    'dagostino-stephens-composite-normal',
+  );
+
+  const nulls = opts && opts.nulls;
+  if (nulls && nulls.length) {
+    return mcDecisionResult(
+      stat,
+      nulls,
+      alpha,
+      Boolean(opts && opts.nullsCalibrated),
+      classic,
+    );
+  }
+
   const draws = mcDraws(xSorted, cdfFn, opts, 202, adStatistic);
   if (draws) {
     const { p, crit } = mcResult(stat, draws, alpha);
-    return { stat, p, crit, pass: p >= alpha, method: 'mc' };
+    const calibrated = typeof (opts && opts.refit) === 'function';
+    return {
+      stat,
+      p,
+      crit,
+      pass: p >= alpha,
+      method: 'mc',
+      calibrated,
+      decision: calibrated ? decisionOf(p, alpha) : 'undecided',
+      bias: calibrated ? undefined : 'unknown',
+      ...classic,
+    };
   }
 
+  // D'Agostino–Stephens is the COMPOSITE-NORMAL null: it is a fair p-value for
+  // the normal family and an unjustified one for every other family (measured
+  // 21…100 % false rejections), so only 'normal' may draw a conclusion here.
   const corr = (a) => adCorrect(a, n);
   const p = adPValue(corr(stat));
   const crit = invertCritical(
@@ -352,7 +648,17 @@ export function adTest(xSorted, cdfFn, opts = {}) {
     1e-6,
     10,
   );
-  return { stat, p, crit, pass: p >= alpha, method: 'asymptotic' };
+  return {
+    stat,
+    p,
+    crit,
+    pass: p >= alpha,
+    method: 'asymptotic',
+    calibrated: isNormal,
+    decision: isNormal ? decisionOf(p, alpha) : 'undecided',
+    bias: isNormal ? 'approximate' : 'family-mismatch',
+    ...classic,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -428,15 +734,16 @@ export function cvmPValue(w2) {
 /**
  * Cramér–von Mises statistic:
  *   W² = 1/(12n) + Σ_i (F(x_i) − (2i−1)/(2n))²
- * @param {number[]} xSorted ascending sample
+ * @param {number[]} xSorted sample (sorted internally when needed)
  * @param {(x:number)=>number} cdfFn fitted CDF
  */
 export function cvmStatistic(xSorted, cdfFn) {
-  const n = xSorted.length;
+  const xs = asSorted(xSorted);
+  const n = xs.length;
   if (!n) return NaN;
   let s = 0;
   for (let i = 0; i < n; i++) {
-    const F = cdfFn(xSorted[i]);
+    const F = cdfFn(xs[i]);
     if (!Number.isFinite(F)) return NaN;
     const d = clamp01(F) - (2 * (i + 1) - 1) / (2 * n);
     s += d * d;
@@ -460,15 +767,54 @@ export function cvmTest(xSorted, cdfFn, opts = {}) {
   const stat = typeof cdfFn === 'function' && n >= 2 ? cvmStatistic(xSorted, cdfFn) : NaN;
   if (!Number.isFinite(stat)) return none(stat, alpha, n);
 
+  // Classic reference: Csörgő–Faraway simple-null CDF — the same asymptotic
+  // p-value scipy's cramervonmises/numerical tools report (conservative when the
+  // parameters were estimated).
+  const classic = classicOf(cvmPValue(stat), 'csorgo-faraway-simple-null');
+
+  const nulls = opts && opts.nulls;
+  if (nulls && nulls.length) {
+    return mcDecisionResult(
+      stat,
+      nulls,
+      alpha,
+      Boolean(opts && opts.nullsCalibrated),
+      classic,
+    );
+  }
+
   const draws = mcDraws(xSorted, cdfFn, opts, 303, cvmStatistic);
   if (draws) {
     const { p, crit } = mcResult(stat, draws, alpha);
-    return { stat, p, crit, pass: p >= alpha, method: 'mc' };
+    const calibrated = typeof (opts && opts.refit) === 'function';
+    return {
+      stat,
+      p,
+      crit,
+      pass: p >= alpha,
+      method: 'mc',
+      calibrated,
+      decision: calibrated ? decisionOf(p, alpha) : 'undecided',
+      bias: calibrated ? undefined : 'conservative',
+      ...classic,
+    };
   }
 
+  // Simple-null CDF: conservative on a composite hypothesis, so a rejection
+  // stands but a non-rejection cannot confirm the family.
   const p = cvmPValue(stat);
   const crit = invertCritical((s) => cvmPValue(s), alpha, 1e-6, 6);
-  return { stat, p, crit, pass: p >= alpha, method: 'asymptotic' };
+  return {
+    stat,
+    p,
+    crit,
+    pass: p >= alpha,
+    method: 'asymptotic',
+    calibrated: false,
+    decision: p < alpha ? 'reject' : 'undecided',
+    bias: 'conservative',
+    ...classic,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -561,39 +907,130 @@ function chi2FromCounts(counts, groups, expected) {
 }
 
 /**
+ * Frozen chi-square binning plan for one observed sample: equal-probability bins
+ * of the fitted CDF (equal-width fallback without `quantileFn`), adjacent groups
+ * with expected < 1 merged, plus the observed counts.
+ * @param {number[]} xSorted observed sample
+ * @param {{bins?:number, k?:number, quantileFn?:Function}} [opts]
+ * @returns {null | {n:number, m:number, edges:number[], expected:number,
+ *          groups:number[][], counts:number[], kParams:number}}
+ */
+function chi2Plan(xSorted, opts = {}) {
+  const xs = asSorted(xSorted);
+  const n = xs.length;
+  if (n < 5) return null;
+  const requested = Math.floor(Number(opts.bins) || 0);
+  const m = requested > 0 ? clamp(requested, 2, 200) : clamp(Math.ceil(Math.sqrt(n)), 5, 30);
+  const quantileFn = typeof opts.quantileFn === 'function' ? opts.quantileFn : null;
+  let edges = quantileFn ? quantileEdges(quantileFn, m) : null;
+  if (!edges) edges = widthEdges(xs, m);
+  if (!edges) return null;
+  const expected = n / m;
+  return {
+    n,
+    m,
+    edges,
+    expected,
+    groups: mergeGroups(m, expected),
+    counts: binCounts(xs, edges),
+    kParams: Math.max(0, Math.floor(Number(opts.k) || 0)),
+  };
+}
+
+/**
+ * χ² from counts on a frozen plan. With `cdf` the expected count of every group
+ * is taken from that CDF (the re-fit Monte-Carlo path: a replicate's own fitted
+ * distribution is not exactly equal-probability over the observed-sample bins);
+ * without it the equal-probability expectation n/m is used (asymptotic path).
+ * @param {object} plan result of chi2Plan
+ * @param {number[]} counts bin counts
+ * @param {null|((x:number)=>number)} cdf expected-count CDF, null for n/m
+ * @returns {{stat:number, bins:number}}
+ */
+function chi2StatWithCdf(plan, counts, cdf) {
+  let stat = 0;
+  let used = 0;
+  for (let g = 0; g < plan.groups.length; g++) {
+    const [a, b] = plan.groups[g];
+    let o = 0;
+    for (let j = a; j <= b; j++) o += counts[j];
+    let e;
+    if (typeof cdf === 'function') {
+      const lo = plan.edges[a];
+      const hi = plan.edges[b + 1];
+      const Flo = Number.isFinite(lo) ? cdf(lo) : 0;
+      const Fhi = Number.isFinite(hi) ? cdf(hi) : 1;
+      if (!Number.isFinite(Flo) || !Number.isFinite(Fhi)) return { stat: NaN, bins: 0 };
+      e = plan.n * clamp01(Fhi - Flo);
+    } else {
+      e = plan.expected * (b - a + 1);
+    }
+    if (!(e > 0)) continue;
+    const d = o - e;
+    stat += (d * d) / e;
+    used++;
+  }
+  return { stat, bins: used };
+}
+
+/**
  * Pearson chi-square goodness-of-fit test with equal-probability bins.
  *
  * Bins are cut at the fitted quantiles (requires `opts.quantileFn`; without it
  * equal-width bins over the sample range are used as a fallback), adjacent
  * intervals with expected count < 1 are merged, and `df = bins − 1 − k`.
- * `B > 0` switches to a parametric bootstrap with the SAME edges (replicates
- * are simulated from the fitted distribution; a refit would only add noise for
- * this test, so `refit` is ignored here).
  *
- * @param {number[]} xSorted ascending finite sample
+ * With `opts.nulls` (from mcNulls, the calibrated path) the p-value comes from
+ * the shared re-fit Monte-Carlo draws, where each replicate is scored against
+ * the frozen observed cells but with expected counts from the REPLICATE's own
+ * fitted CDF. Without `nulls`, `B > 0` uses the legacy per-test bootstrap
+ * (same cells, expectation n/m, no refit); the asymptotic path uses the χ²_df
+ * approximation.
+ *
+ * @param {number[]} xSorted sample (sorted internally when needed)
  * @param {(x:number)=>number} cdfFn fitted CDF (used only for the sanity check)
- * @param {{k?:number, alpha?:number, B?:number, seed?:number, bins?:number, quantileFn?:Function}} [opts]
+ * @param {{k?:number, alpha?:number, B?:number, seed?:number, bins?:number,
+ *          quantileFn?:Function, nulls?:Float64Array}} [opts]
  */
 export function chi2Test(xSorted, cdfFn, opts = {}) {
-  const n = Array.isArray(xSorted) ? xSorted.length : 0;
+  const xs = asSorted(xSorted);
+  const n = xs.length;
   const alpha = levelOpt(opts);
-  const kParams = Math.max(0, Math.floor(Number(opts.k) || 0));
-  const requested = Math.floor(Number(opts.bins) || 0);
-  const m = requested > 0 ? clamp(requested, 2, 200) : clamp(Math.ceil(Math.sqrt(n)), 5, 30);
-  const fail = (stat) => ({ stat, p: NaN, crit: NaN, pass: false, method: 'none' });
+  const fail = (stat) => ({
+    stat,
+    p: NaN,
+    crit: NaN,
+    pass: false,
+    method: 'none',
+    calibrated: false,
+    decision: 'undecided',
+    classicP: null,
+    classicBasis: 'pearson-chi2-equal-prob-bins',
+  });
   if (n < 5 || typeof cdfFn !== 'function') return fail(NaN);
 
-  const quantileFn = typeof opts.quantileFn === 'function' ? opts.quantileFn : null;
-  let edges = quantileFn ? quantileEdges(quantileFn, m) : null;
-  if (!edges) edges = widthEdges(xSorted, m);
-  if (!edges) return fail(NaN);
-
-  const counts = binCounts(xSorted, edges);
-  const expected = n / m;
-  const groups = mergeGroups(m, expected);
-  const base = chi2FromCounts(counts, groups, expected);
-  const df = base.bins - 1 - kParams;
+  const plan = chi2Plan(xs, opts);
+  if (!plan) return fail(NaN);
+  const base = chi2StatWithCdf(plan, plan.counts, null);
+  const df = base.bins - 1 - plan.kParams;
   if (!(df >= 1) || !Number.isFinite(base.stat)) return fail(base.stat);
+
+  // Classic reference: the χ²_df asymptotic p-value on THIS tool's equal-probability
+  // bins. Other tools bin differently (MATLAB chi2gof: equal-width by default),
+  // so the χ² number is only comparable when the binning matches.
+  const classicP = gammaIncompleteQ(df / 2, base.stat / 2);
+  const classic = classicOf(classicP, 'pearson-chi2-equal-prob-bins');
+
+  const nulls = opts && opts.nulls;
+  if (nulls && nulls.length) {
+    return mcDecisionResult(
+      base.stat,
+      nulls,
+      alpha,
+      Boolean(opts && opts.nullsCalibrated),
+      classic,
+    );
+  }
 
   const crit = invertCritical(
     (s) => gammaIncompleteQ(df / 2, s / 2),
@@ -603,6 +1040,7 @@ export function chi2Test(xSorted, cdfFn, opts = {}) {
   );
 
   const B = replicates(opts);
+  const quantileFn = typeof opts.quantileFn === 'function' ? opts.quantileFn : null;
   if (B > 0 && quantileFn) {
     const rand = mulberry32(((Number(opts.seed) || DEFAULT_SEED) + 404) >>> 0);
     const draws = [];
@@ -619,20 +1057,35 @@ export function chi2Test(xSorted, cdfFn, opts = {}) {
       }
       if (!okSim) continue;
       sim.sort((a, c) => a - c);
-      const c = binCounts(sim, edges);
-      const s = chi2FromCounts(c, groups, expected).stat;
+      const c = binCounts(sim, plan.edges);
+      const s = chi2StatWithCdf(plan, c, null).stat;
       if (Number.isFinite(s)) draws.push(s);
     }
     if (draws.length) {
       draws.sort((a, c) => a - c);
-      const arr = Float64Array.from(draws);
-      const { p, crit: mcCrit } = mcResult(base.stat, arr, alpha);
-      return { stat: base.stat, p, crit: mcCrit, pass: p >= alpha, method: 'mc' };
+    return mcDecisionResult(
+      base.stat,
+      Float64Array.from(draws),
+      alpha,
+      typeof (opts && opts.refit) === 'function',
+      classic,
+    );
     }
   }
 
-  const p = gammaIncompleteQ(df / 2, base.stat / 2);
-  return { stat: base.stat, p, crit, pass: p >= alpha, method: 'asymptotic' };
+  const p = classicP;
+  return {
+    stat: base.stat,
+    p,
+    crit,
+    pass: p >= alpha,
+    method: 'asymptotic',
+    calibrated: false,
+    decision: 'undecided',
+    bias: 'approximate',
+    df,
+    ...classic,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -647,6 +1100,10 @@ function none(stat, alpha, n) {
     crit: NaN,
     pass: false,
     method: 'none',
+    calibrated: false,
+    decision: 'undecided',
+    classicP: null,
+    classicBasis: 'none',
     n,
   };
 }

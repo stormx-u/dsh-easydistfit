@@ -646,6 +646,9 @@ const lognormal = {
     return lp === -Infinity ? 0 : Math.exp(lp)
   },
   logpdf(x, p) {
+    // A NaN abscissa has an undefined (not zero) density: propagate NaN rather
+    // than letting it fall through the `x > 0` guard as -Infinity.
+    if (Number.isNaN(x)) return NaN
     const s = p.sigma
     if (!(s > 0) || !(x > 0) || !isNum(p.mu)) return x > 0 ? NaN : -Infinity
     const u = Math.log(x)

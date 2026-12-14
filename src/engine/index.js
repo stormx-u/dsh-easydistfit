@@ -17,12 +17,16 @@ export {
   aic,
   bic,
   aicWeights,
+  verdictOf,
   ANALYZE_DEFAULTS,
   QUANTILE_PROBS,
 } from './analyze.js';
 
 /* distribution registry --------------------------------------------------- */
 export { DISTS } from './distributions.js';
+
+/* closed-form fitted-distribution moments --------------------------------- */
+export { analyticMoments, ANALYTIC_MOMENT_IDS } from './moments.js';
 
 /* descriptive statistics / plots data ------------------------------------ */
 export {
@@ -45,6 +49,7 @@ export {
   adTest,
   cvmTest,
   chi2Test,
+  mcNulls,
   ksStatistic,
   adStatistic,
   cvmStatistic,

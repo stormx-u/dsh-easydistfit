@@ -49,10 +49,21 @@ export function buildPrompt(summary) {
   const datasets = Array.isArray(summary?.datasets) ? summary.datasets.slice(0, 8) : []
   const ranking = Array.isArray(summary?.ranking) ? summary.ranking.slice(0, 40) : []
   const warnings = Array.isArray(summary?.warnings) ? summary.warnings.map((w) => truncate(w, 160)).slice(0, 8) : []
+  const calibration = isObject(summary?.calibration) ? summary.calibration : null
   const digest = {
     significance: alpha,
     tests,
     candidateFamilies: chosen,
+    calibration: calibration
+      ? {
+          method: truncate(calibration.method, 16),
+          B: num(calibration.B, 6) ?? 0,
+          targetB: num(calibration.targetB, 6) ?? num(calibration.B, 6) ?? 0,
+          refitEveryReplicate: Boolean(calibration.refit ?? calibration.mcRefit),
+          pValues: truncate(calibration.pValues, 48),
+          note: truncate(calibration.note, 240),
+        }
+      : undefined,
     datasets: datasets.map((ds) => ({
       name: truncate(ds?.name, 24),
       n: num(ds?.n, 6),
@@ -96,6 +107,14 @@ export function buildPrompt(summary) {
       adP: num(row?.p?.ad),
       cvmP: num(row?.p?.cvm),
       chi2P: num(row?.p?.chi2),
+      // Classic (parameter-known) p — what scipy/MATLAB print for the same fit.
+      // Present for cross-checking only; never the basis for a verdict.
+      ksClassicP: num(row?.classicP?.ks),
+      adClassicP: num(row?.classicP?.ad),
+      cvmClassicP: num(row?.classicP?.cvm),
+      chi2ClassicP: num(row?.classicP?.chi2),
+      // Tests that are asymptotic-only: their large p NEVER proves a good fit.
+      uncalibratedTests: Array.isArray(row?.uncalibrated) ? row.uncalibrated.map((t) => truncate(t, 8)).slice(0, 4) : [],
       verdict: truncate(row?.verdict, 12),
     })),
     warnings,
@@ -114,8 +133,8 @@ export function buildPrompt(summary) {
     '   - 形状细节：histogram 的计数值 → 是否单峰、是否有空档、双峰、截断或堆积；',
     '   - 多列时对比列间差异：哪列更稳定、哪列偏得更厉害，并给出可能的工程原因。',
     '4. 「推荐分布与依据」要把分布族和形态对应起来，而不是只报排名：例如 Weibull 形状参数<1 提示早期失效/衰减、>1 提示磨损失效；对数正态对应乘性过程；Gamma 对应累积/等待过程；GPD/GEV 对应超阈值尾部；正态对应加性误差；均匀对应有明确上下限且分布平坦。引用 AIC、ΔAIC、Akaike 权重、参数文本与各项 p 值支撑结论。',
-    `5. 解释显著性水平 α=${alpha} 下「接受 / 部分拒绝 / 拒绝」的含义：p<α 只表示在该检验下不能认为数据来自该分布，并不说明数据来自哪个分布；并说明 best.ppDeviation 的 maxDev 与 atQuantile 落在何处（如 maxDev 出现在 P>0.9 表示上尾偏差大，落在 P<0.1 表示下尾偏差大）。`,
-    '6. 关注参数个数相对样本量的过拟合风险，指出 AIC 靠前但检验被拒绝这类矛盾怎么读；若 smallSample=true 或 warnings 非空，必须明确提醒结论仅供参考。',
+    `5. 解释显著性水平 α=${alpha} 下的判定口径：p<α 判「拒绝」；p≥α 判「不拒绝」——「不拒绝」只表示该检验没有足够证据拒绝，≠ 该分布正确。只有经参数自助校准的检验（calibration.method 为 mc，或 mixed 中未列入 uncalibratedTests 的检验）才有权判「不拒绝/拒绝」；渐近近似（未校准，pValues=asymptotic 或该行为 uncalibratedTests）只能 p<α 时判「拒绝」，p≥α 一律写「无法判定」。全文禁止使用「接受」一词。同时说明 best.ppDeviation 的 maxDev 与 atQuantile 落在何处（如 maxDev 出现在 P>0.9 表示上尾偏差大，落在 P<0.1 表示下尾偏差大）。若 calibration.B 与 targetB 不同，说明有效 B 已按耗时预算降档。注意同族同时做 3~4 个检验，α=0.05 时族级误判率约 10~15%。ranking 里的 ksClassicP/adClassicP/cvmClassicP/chi2ClassicP 是经典（参数已知）p 值，与 scipy/MATLAB 的经典口径一致（A-D 仅正态族有值、χ² 取决于分箱），用户要拿它和其他工具对照；引用时必须说明它仅供对照、不参与判定，不要让经典 p 值影响「拒绝/不拒绝/无法判定」的结论。`,
+    '6. 关注参数个数相对样本量的过拟合风险，指出 AIC 靠前但检验被拒绝、或检验「不拒绝」但 AIC/ΔAIC 很差这两类矛盾该怎么读；若 smallSample=true 或 warnings 非空，必须明确提醒结论仅供参考。',
     '7. 不要重复原始表格、不要输出 JSON、不要编造 JSON 里没有的数字；不确定就直说不确定。总长度 500–900 字，短句、可执行。',
     '',
     '计算结果 JSON：',
